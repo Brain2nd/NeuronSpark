@@ -4,12 +4,16 @@
 [![OpenReview](https://img.shields.io/badge/OpenReview-NeurIPS%202026%20submission-8c1b13.svg)](https://openreview.net/forum?id=P7pyNdvnfr)
 ![AAAI 2027](https://img.shields.io/badge/AAAI%202027-NeuronSpark--Vision-0b5cad.svg)
 [![License: CC BY-NC-SA 4.0](https://img.shields.io/badge/License-CC%20BY--NC--SA%204.0-lightgrey.svg)](https://creativecommons.org/licenses/by-nc-sa/4.0/)
-[![W&B: 2B pre-training](https://img.shields.io/badge/W%26B-2B%20pre--training%2C%20live-FFBE00.svg)](https://forge.coreweave.com/wandb/brain2nd/ns-pretrain/runs/3wyvdeuf)
+[![SwanLab: 2B pre-training](https://img.shields.io/badge/SwanLab-2B%20pre--training%2C%20live-438440.svg)](https://swanlab.cn/@Brain2nd/ns-pretrain/runs/3wyvdeuf)
+[![W&B: 2B pre-training](https://img.shields.io/badge/W%26B-2B%20pre--training%2C%20to%2031.5B%20tokens-FFBE00.svg)](https://forge.coreweave.com/wandb/brain2nd/ns-pretrain/runs/3wyvdeuf)
 
 **Pre-training in progress.** A 2B-parameter NeuronSpark is being pre-trained from scratch on the open MiniCPM corpora
-(one GPU, started 2026-11-02); the training curves are public on Weights & Biases:
-https://forge.coreweave.com/wandb/brain2nd/ns-pretrain/runs/3wyvdeuf -- loss, learning rate, throughput and the
-held-out losses per corpus, updated as it runs.  The trainer is [NeuronSpark-Trainer](https://github.com/Brain2nd/NeuronSpark-Trainer).
+(one GPU, started 2026-11-02); the training curves are public on SwanLab:
+https://swanlab.cn/@Brain2nd/ns-pretrain/runs/3wyvdeuf -- loss, learning rate, throughput and the
+held-out losses per corpus, updated as it runs.  Until 2026-12-05 the run was logged to Weights & Biases, which is not
+reachable from mainland China; that record stays public at
+https://forge.coreweave.com/wandb/brain2nd/ns-pretrain/runs/3wyvdeuf (its first 31.5B tokens), and every value of it
+was copied into the SwanLab run, which continues it under the same run id.  The trainer is [NeuronSpark-Trainer](https://github.com/Brain2nd/NeuronSpark-Trainer).
 
 > **NeuronSpark: A Spiking Neural Network Language Model with Selective State Space Dynamics**\
 > Zhengzheng Tang, Hao Zhu, Zhewei Chen, Dajiang Tao\
@@ -273,8 +277,8 @@ measured at 10B tokens.
 | UltraData-Code L3 | no | 1.527 | **1.492** | −0.035 |
 | InfLLM long-context mix | no | 2.019 | **1.986** | −0.033 |
 
-The NeuronSpark side of this comparison is public: it is the first 10B tokens of the W&B run above
-(https://forge.coreweave.com/wandb/brain2nd/ns-pretrain/runs/3wyvdeuf), which logs the training loss and the
+The NeuronSpark side of this comparison is public: it is the first 10B tokens of the run above
+(https://swanlab.cn/@Brain2nd/ns-pretrain/runs/3wyvdeuf; the same values on W&B: https://forge.coreweave.com/wandb/brain2nd/ns-pretrain/runs/3wyvdeuf), which logs the training loss and the
 held-out loss of every source at every 2B checkpoint.
 
 ### Speed

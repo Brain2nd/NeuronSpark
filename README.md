@@ -85,7 +85,7 @@ the tag's operators.
 import torch
 from neuronspark import NeuronSparkLMHeadModel, load_tokenizer
 
-name = "Brain2nd/trunk2b-backup"                        # a repository on the Hugging Face Hub, or a local path
+name = "Brain2nd/trunk_20261102T2245Z-backup"           # a repository on the Hugging Face Hub, or a local path
 tokenizer = load_tokenizer(name)
 model = NeuronSparkLMHeadModel.from_pretrained(name)    # fetched once, then read from the local cache
 
@@ -104,7 +104,7 @@ ends every document with the tokenizer's end token and adds no start token, henc
 
 | checkpoint | parameters | trained on |
 |---|---|---|
-| `Brain2nd/trunk2b-backup` | 2.04B (8.2 GB of weights) | 4.30B tokens of the open MiniCPM pre-training corpora: the public backup of a pre-training line (two B200s) |
+| `Brain2nd/trunk_20261102T2245Z-backup` | 2.04B (8.2 GB of weights) | the open MiniCPM pre-training corpora, 31.40B tokens on 2026-12-06: the public backup of the 2B pre-training line on one GB300, replaced by its newest checkpoint at every validation (every 2B tokens) |
 
 ### Generation
 

@@ -74,8 +74,8 @@ model, so each model has its own operator set:
 The command above installs `main`, the B200's set.  On a GB300, install the tag (append `@gb300-operators-20261116` to
 the repository URL): the same model and the same checkpoint format, with the GB300's operators.  The tag predates
 loading by repository name; its `from_pretrained` takes a local checkpoint directory.  `main` has not been run on a
-GB300, and no other GPU model is supported.  The speed tables under [Results](#results) were measured on a GB300 with
-the tag's operators.
+GB300, and no other GPU model is supported.  The speed tables under [Results](#results) are given for both: on B200s
+with `main`'s operators and on a GB300 with the tag's.
 
 ## Usage
 
@@ -283,12 +283,148 @@ held-out loss of every source at every 2B checkpoint.
 
 ### Speed
 
-1.3B-parameter models on one NVIDIA GB300.  NeuronSpark is measured with the operators of this repository in our
-training stack and serving engine (the serving engine is not part of this repository).
+NeuronSpark against a Llama-style Transformer of the same size on the same GPU, for each supported GPU model: on B200s
+with the operators of `main`, and on a GB300 with the operators of the tag `gb300-operators-20261116`.  In every table
+a ratio NeuronSpark ÷ Transformer above 1 means that NeuronSpark is the faster of the two.
+
+#### NVIDIA B200, with the operators of `main`
+
+Four model sizes, on one B200 and on two B200s joined by NVLink (measured 2026-11-20 to 22): the ~200M, ~500M and
+~1.3B models of the BabyLM comparison above and a 2B model with the layer widths and depth of the pre-training run and
+that comparison's vocabulary, each against the Hugging Face Llama Transformer of its size (parameters: NeuronSpark
+217.5M / 508.6M / 1,270.3M / 2,088.5M, Transformer 199.6M / 501.4M / 1,312.0M / 1,984.5M).  The training rows and the
+prompts are 1,024-token rows of the BabyLM corpus, the same for both models.
+
+**Training.**  One update of 1 to 32 rows of 1,024 tokens (forward, backward, gradient clipping, AdamW); tokens per
+second.  NeuronSpark: the training step of [NeuronSpark-Trainer](https://github.com/Brain2nd/NeuronSpark-Trainer),
+captured as a CUDA graph.  Transformer: the fastest stack measured at each size and batch size: full-graph
+`torch.compile` (its default mode or `reduce-overhead`), bf16 compute with fp32 master weights, Transformer Engine
+FusedAdam.  With activation recomputation, NeuronSpark recomputes its dendritic neuron layers in the backward pass and
+the Transformer recomputes every layer.
+
+One GPU; each cell is the faster of the model's two readings, with and without activation recomputation (NeuronSpark
+2B at 32 rows fits in the GPU's memory only with it):
+
+| tok/s | 1 row | 2 rows | 4 rows | 8 rows | 16 rows | 32 rows |
+|---|---|---|---|---|---|---|
+| Transformer 200M | 65,670 | 122,513 | 192,896 | 276,614 | 330,942 | 378,359 |
+| NeuronSpark 200M | 54,543 | 91,243 | 139,811 | 188,742 | 225,422 | 239,338 |
+| NeuronSpark ÷ Transformer | 0.83× | 0.74× | 0.72× | 0.68× | 0.68× | 0.63× |
+| Transformer 500M | 50,747 | 89,645 | 135,728 | 184,076 | 203,532 | 218,706 |
+| NeuronSpark 500M | 58,443 | 91,298 | 127,518 | 155,435 | 166,749 | 173,088 |
+| NeuronSpark ÷ Transformer | 1.15× | 1.02× | 0.94× | 0.84× | 0.82× | 0.79× |
+| Transformer 1.3B | 30,483 | 50,923 | 70,685 | 86,777 | 96,831 | 104,048 |
+| NeuronSpark 1.3B | 32,898 | 50,052 | 65,324 | 73,657 | 78,866 | 81,536 |
+| NeuronSpark ÷ Transformer | 1.08× | 0.98× | 0.92× | 0.85× | 0.81× | 0.78× |
+| Transformer 2B | 17,249 | 32,530 | 45,208 | 61,298 | 67,517 | 71,692 |
+| NeuronSpark 2B | 25,402 | 37,545 | 45,735 | 51,257 | 54,602 | 48,600 |
+| NeuronSpark ÷ Transformer | 1.47× | 1.15× | 1.01× | 0.84× | 0.81× | 0.68× |
+
+One GPU, both models with activation recomputation:
+
+| tok/s | 1 row | 2 rows | 4 rows | 8 rows | 16 rows | 32 rows |
+|---|---|---|---|---|---|---|
+| Transformer 200M | 65,670 | 122,513 | 188,999 | 229,490 | 271,816 | 330,838 |
+| NeuronSpark 200M | 51,065 | 84,450 | 127,330 | 168,777 | 201,144 | 213,538 |
+| NeuronSpark ÷ Transformer | 0.78× | 0.69× | 0.67× | 0.74× | 0.74× | 0.65× |
+| Transformer 500M | 50,747 | 87,775 | 127,869 | 159,282 | 174,372 | 188,052 |
+| NeuronSpark 500M | 54,030 | 83,402 | 114,318 | 136,973 | 145,280 | 149,994 |
+| NeuronSpark ÷ Transformer | 1.06× | 0.95× | 0.89× | 0.86× | 0.83× | 0.80× |
+| Transformer 1.3B | 28,470 | 45,565 | 61,997 | 74,051 | 81,294 | 86,668 |
+| NeuronSpark 1.3B | 30,413 | 45,497 | 57,868 | 63,930 | 68,041 | 70,668 |
+| NeuronSpark ÷ Transformer | 1.07× | 1.00× | 0.93× | 0.86× | 0.84× | 0.82× |
+| Transformer 2B | 17,249 | 32,415 | 42,810 | 51,747 | 56,188 | 59,346 |
+| NeuronSpark 2B | 23,315 | 33,636 | 40,247 | 45,401 | 47,168 | 48,600 |
+| NeuronSpark ÷ Transformer | 1.35× | 1.04× | 0.94× | 0.88× | 0.84× | 0.82× |
+
+Two GPUs on one training job, with the header's rows on each GPU (NeuronSpark: the data-parallel step of
+NeuronSpark-Trainer, the gradients summed across the GPUs inside the captured step; Transformer:
+`DistributedDataParallel` under `torch.compile`); tokens per second of the two GPUs together, each cell the faster of
+the readings taken (–: not measured):
+
+| tok/s, both GPUs | 1 row per GPU | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| Transformer 200M | 105,504 | – | – | 522,188 | – | 695,277 |
+| NeuronSpark 200M | 103,689 | – | – | 369,013 | – | 468,250 |
+| NeuronSpark ÷ Transformer | 0.98× | – | – | 0.71× | – | 0.67× |
+| Transformer 500M | 79,789 | – | – | 328,381 | – | 403,225 |
+| NeuronSpark 500M | 109,742 | – | – | 302,018 | – | 334,696 |
+| NeuronSpark ÷ Transformer | 1.38× | – | – | 0.92× | – | 0.83× |
+| Transformer 1.3B | 38,515 | 71,794 | 125,142 | 158,061 | 178,194 | 193,566 |
+| NeuronSpark 1.3B | 62,377 | 96,191 | 125,814 | 142,021 | 153,468 | 158,880 |
+| NeuronSpark ÷ Transformer | 1.62× | 1.34× | 1.01× | 0.90× | 0.86× | 0.82× |
+| Transformer 2B | 30,279 | – | – | 111,585 | – | 136,254 |
+| NeuronSpark 2B | 49,399 | – | – | 101,060 | – | 96,404 |
+| NeuronSpark ÷ Transformer | 1.63× | – | – | 0.91× | – | 0.71× |
+
+**Inference.**  Batches of 1,024-token prompts.  NeuronSpark: the generation path of this repository
+(`neuronspark.utils.generation`: the prefill call and the single-token decode step, each captured as a CUDA graph).
+Transformer: vLLM 0.30.0, its offline engine, on the same prompts.  Times in milliseconds; the ratio is the
+Transformer's time over NeuronSpark's.
+
+One GPU, the GPU time of one prefill call and of one decode step (NeuronSpark: CUDA events around the captured call;
+Transformer: the union of the intervals of vLLM's kernels):
+
+| ms | prefill, batch 1 | prefill, batch 8 | decode step, batch 1 | decode step, batch 8 | decode step, batch 32 |
+|---|---|---|---|---|---|
+| Transformer 200M | 1.534 | 5.519 | 0.872 | 0.954 | 1.179 |
+| NeuronSpark 200M | 4.731 | 12.894 | 0.918 | 1.222 | 1.513 |
+| NeuronSpark ÷ Transformer | 0.32× | 0.43× | 0.95× | 0.78× | 0.78× |
+| Transformer 500M | 1.965 | 8.751 | 1.021 | 1.147 | 1.578 |
+| NeuronSpark 500M | 4.125 | 14.665 | 0.785 | 1.086 | 1.406 |
+| NeuronSpark ÷ Transformer | 0.48× | 0.60× | 1.30× | 1.06× | 1.12× |
+| Transformer 1.3B | 4.392 | 21.604 | 1.810 | 1.828 | 2.781 |
+| NeuronSpark 1.3B | 7.310 | 31.747 | 1.311 | 1.753 | 2.490 |
+| NeuronSpark ÷ Transformer | 0.60× | 0.68× | 1.38× | 1.04× | 1.12× |
+| Transformer 2B | 5.928 | 30.565 | 2.354 | 2.444 | 3.578 |
+| NeuronSpark 2B | 9.066 | 46.257 | 1.613 | 2.140 | 3.102 |
+| NeuronSpark ÷ Transformer | 0.65× | 0.66× | 1.46× | 1.14× | 1.15× |
+
+One GPU, decoding end to end: the time per decode step (one token for every prompt of the batch) when the batch
+generates 128 tokens per prompt (NeuronSpark: the whole generation call, its prefill included, over 128; Transformer:
+vLLM's latency of 128 output tokens minus its latency of 1, over 127):
+
+| ms per decode step | batch 1 | batch 8 | batch 32 |
+|---|---|---|---|
+| Transformer 200M | 2.442 | 2.818 | 3.248 |
+| NeuronSpark 200M | 0.961 | 1.325 | 1.829 |
+| NeuronSpark ÷ Transformer | 2.54× | 2.13× | 1.78× |
+| Transformer 500M | 2.361 | 2.627 | 2.857 |
+| NeuronSpark 500M | 0.818 | 1.201 | 1.811 |
+| NeuronSpark ÷ Transformer | 2.89× | 2.19× | 1.58× |
+| Transformer 1.3B | 1.892 | 2.677 | 3.745 |
+| NeuronSpark 1.3B | 1.366 | 1.994 | 3.415 |
+| NeuronSpark ÷ Transformer | 1.38× | 1.34× | 1.10× |
+| Transformer 2B | 2.397 | 2.668 | 3.975 |
+| NeuronSpark 2B | 1.683 | 2.490 | 4.491 |
+| NeuronSpark ÷ Transformer | 1.42× | 1.07× | 0.88× |
+
+Two GPUs, the GPU time of a batch on both (NeuronSpark: the faster of tensor-parallel inference across the two GPUs
+and of half the batch on each GPU; Transformer: half the batch on each GPU):
+
+| ms | prefill, batch 2 | prefill, batch 8 | decode step, batch 2 | decode step, batch 8 | decode step, batch 32 |
+|---|---|---|---|---|---|
+| Transformer 200M | 1.534 | 2.733 | 0.872 | 0.943 | 1.007 |
+| NeuronSpark 200M | 4.731 | 8.110 | 0.918 | 1.227 | 1.524 |
+| NeuronSpark ÷ Transformer | 0.32× | 0.34× | 0.95× | 0.77× | 0.66× |
+| Transformer 500M | 1.965 | 4.370 | 1.021 | 1.106 | 1.294 |
+| NeuronSpark 500M | 4.125 | 8.943 | 0.785 | 1.058 | 1.335 |
+| NeuronSpark ÷ Transformer | 0.48× | 0.49× | 1.30× | 1.05× | 0.97× |
+| Transformer 1.3B | 4.392 | 12.313 | 1.810 | 1.916 | 2.117 |
+| NeuronSpark 1.3B | 7.310 | 17.479 | 1.311 | 1.692 | 2.166 |
+| NeuronSpark ÷ Transformer | 0.60× | 0.70× | 1.38× | 1.13× | 0.98× |
+| Transformer 2B | 5.928 | 18.139 | 2.354 | 2.570 | 2.832 |
+| NeuronSpark 2B | 9.066 | 25.223 | 1.613 | 1.939 | 2.505 |
+| NeuronSpark ÷ Transformer | 0.65× | 0.72× | 1.46× | 1.33× | 1.13× |
+
+#### NVIDIA GB300, with the operators of the tag `gb300-operators-20261116`
+
+1.3B-parameter models on one NVIDIA GB300.  NeuronSpark is measured with the operators of the tag in our training
+stack and serving engine (the serving engine is not part of this repository).
 
 **Inference.**  Online serving: requests with 1,024-token random prompts and 256 generated tokens, at concurrency 1, 8
-and 32; output tokens per second.  Compared with: the 1.3B Transformer of the table above (a Hugging Face Llama
-checkpoint) served by vLLM 0.30.0 on the same GPU with the same workload.
+and 32; output tokens per second.  Compared with: the 1.3B Transformer of the BabyLM comparison above (a Hugging Face
+Llama checkpoint) served by vLLM 0.30.0 on the same GPU with the same workload.
 
 | output tok/s | concurrency 1 | concurrency 8 | concurrency 32 |
 |---|---|---|---|

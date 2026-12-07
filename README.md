@@ -2,7 +2,7 @@
 
 [![arXiv](https://img.shields.io/badge/arXiv-2603.16148-b31b1b.svg)](https://arxiv.org/abs/2603.16148)
 [![OpenReview](https://img.shields.io/badge/OpenReview-NeurIPS%202026%20submission-8c1b13.svg)](https://openreview.net/forum?id=P7pyNdvnfr)
-![AAAI 2027](https://img.shields.io/badge/AAAI%202027-NeuronSpark--Vision-0b5cad.svg)
+[![AAAI 2027](https://img.shields.io/badge/AAAI%202027-NeuronSpark--Vision-0b5cad.svg)](https://arxiv.org/abs/2612.06681)
 [![License: CC BY-NC-SA 4.0](https://img.shields.io/badge/License-CC%20BY--NC--SA%204.0-lightgrey.svg)](https://creativecommons.org/licenses/by-nc-sa/4.0/)
 [![SwanLab: 2B pre-training](https://img.shields.io/badge/SwanLab-2B%20pre--training%2C%20live-438440.svg)](https://swanlab.cn/@Brain2nd/ns-pretrain/runs/3wyvdeuf)
 [![W&B: 2B pre-training](https://img.shields.io/badge/W%26B-2B%20pre--training%2C%20to%2031.5B%20tokens-FFBE00.svg)](https://forge.coreweave.com/wandb/brain2nd/ns-pretrain/runs/3wyvdeuf)
@@ -25,7 +25,8 @@ was copied into the SwanLab run, which continues it under the same run id.  The 
 
 > **NeuronSpark-Vision: Parameter-Matched Spiking Visual Towers for Frozen Multimodal Models**\
 > Zhengzheng Tang, Hao Zhu, Zhewei Chen, Dajiang Tao\
-> Accepted at AAAI 2027 (Main Technical Track)
+> Accepted at AAAI 2027 (Main Technical Track)\
+> Paper: https://arxiv.org/abs/2612.06681
 
 ## About
 
@@ -528,7 +529,8 @@ takes).
   title={NeuronSpark-Vision: Parameter-Matched Spiking Visual Towers for Frozen Multimodal Models},
   author={Tang, Zhengzheng and Zhu, Hao and Chen, Zhewei and Tao, Dajiang},
   booktitle={Proceedings of the AAAI Conference on Artificial Intelligence},
-  year={2027}
+  year={2027},
+  url={https://arxiv.org/abs/2612.06681}
 }
 ```
 

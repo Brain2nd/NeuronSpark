@@ -52,6 +52,19 @@ Numerics contract (training, whole-row regime):
   bf16 partial sums (several bf16 roundings per output instead of one).  The weight gradient is one beta-0 GEMM over
   all rows.
 
+* the GB10 (compute capability 12.1): the forward and the input gradient run in
+  :func:`neuronspark.ops.triton.linear_gemm.linear_gemm` / ``linear_gemm_dx`` on the same operands instead of cuBLAS
+  (fp32 accumulation in the order of the contraction index; one bf16 rounding, or for the input gradient of an fp32
+  input the fp32 sums stored as they are; a contraction over more than 32,768 weight rows, the readout's, is summed in
+  blocks of that many rows whose fp32 sums are added in their order; the padded layout as above, its pad columns exactly
+  0).  cuBLAS's bf16 GEMM on that GPU serves many aligned shapes too with the split-K kernel of bf16 partial sums (512
+  rows by (128, 1536) or (256, 1536): a fifth to a third of the outputs are not the rounded product and some leave the
+  per-operator rule), and a forward without autograd is the inference product below, which runs in that kernel there:
+  the two forwards of an activation recomputation are then the same bits.  The weight gradient is fp32 there as
+  elsewhere; its products of at least 256 tiles of 128 x 128 that stay one GEMM (the in- and out-projections, the
+  readout) run in the product kernel of :mod:`neuronspark.ops.triton.wgrad` instead of cuBLAS's GEMM: the fp32 sums over
+  the rows in their order, written or added to the buffer as that GEMM does.
+
 Inference (no autograd needed): ``F.linear(x.to(bf16), w)`` where ``w`` is the bf16 copy made by :func:`cache_bf16_`
 when one is present and current, else ``weight.to(bf16)``; the two hold the same values while the cache is current.  A
 cache whose weight was modified after caching (a version bump), moved or re-typed raises: call
@@ -64,9 +77,12 @@ aligned extent keeps cuBLAS off its unaligned kernel: 0.08 ms against 0.11 / 0.3
 accumulation and one bf16 rounding (the same reference): a product of one row and up to 4,096 output features
 (:func:`neuronspark.ops.triton.linear_row.linear_row`: the projections of a step of one sequence), and a product of 2
 to 32 rows and fewer than 16 output features (:func:`neuronspark.ops.triton.linear_small_n.linear_small_n`: the step's
-per-head projections, a split-K GEMM and a reduction on cuBLAS).  :func:`linear_add` is an inference product with
-an addend (and, optionally, an input that is the product of two bf16 rows): at one row the neighbours ride in the
-product's kernel.
+per-head projections, a split-K GEMM and a reduction on cuBLAS).  On the GB10 (compute capability 12.1) every other
+inference product on CUDA runs in :func:`neuronspark.ops.triton.linear_gemm.linear_gemm` instead of cuBLAS, with the
+same arithmetic (fp32 accumulation, one bf16 rounding): cuBLAS's bf16 GEMM on that GPU serves many aligned shapes too
+with the split-K kernel of bf16 partial sums, and serves a row by another kernel as the number of rows of the call
+changes.  :func:`linear_add` is an inference product with an addend (and, optionally, an input that is the product of
+two bf16 rows): at one row the neighbours ride in the product's kernel.
 
 Pure-torch reference :func:`linear_ref`: the same bf16-rounded operands multiplied in float64, the output rounded
 once to bf16; its gradients are float64 products delivered in the inputs' dtypes.
@@ -77,6 +93,8 @@ from typing import Optional, Sequence, Tuple
 
 import torch
 import torch.nn.functional as F
+
+from neuronspark.ops.triton import is_gb10
 
 __all__ = [
     "Fp32WgradLinearFn",
@@ -367,8 +385,9 @@ def _operands(x: torch.Tensor, weight: torch.Tensor) -> Tuple[torch.Tensor, torc
 def _weight_grad(dy2: torch.Tensor, x2: torch.Tensor, n: int, out: Optional[torch.Tensor] = None,
                  accumulate: bool = False) -> torch.Tensor:
     """``dy2[:, :n]^T x2`` in fp32, written into ``out`` (a new tensor when None) or added into it: on CUDA
-    :func:`neuronspark.ops.triton.wgrad.weight_grad` (row chunks and a partial sum for the products it takes, else
-    this GEMM), elsewhere one GEMM (``torch.mm`` / ``torch.addmm`` with ``out_dtype=float32``)."""
+    :func:`neuronspark.ops.triton.wgrad.weight_grad` (row chunks and a partial sum, on the GB10 the product kernel,
+    for the products they take, else this GEMM), elsewhere one GEMM (``torch.mm`` / ``torch.addmm`` with
+    ``out_dtype=float32``)."""
     if dy2.is_cuda:
         from neuronspark.ops.triton.wgrad import weight_grad
         return weight_grad(dy2, x2, n, out=out, accumulate=accumulate)
@@ -392,7 +411,12 @@ class Fp32WgradLinearFn(torch.autograd.Function):
     def forward(ctx, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         xb, wb = _operands(x, weight)
         n = int(weight.shape[0])
-        out = F.linear(xb, wb)
+        if xb.is_cuda and int(xb.shape[-1]) > 0 and is_gb10(xb.device):
+            # the GB10: the product in the package's kernel of one rounding (the module docstring)
+            from neuronspark.ops.triton.linear_gemm import linear_gemm
+            out = linear_gemm(xb, wb)
+        else:
+            out = F.linear(xb, wb)
         if out.dtype != torch.bfloat16:
             raise RuntimeError(f"neuronspark.ops.linear: the GEMM produced {out.dtype}, expected bf16 (an fp16 "
                                "autocast region is not supported)")
@@ -429,7 +453,14 @@ class Fp32WgradLinearFn(torch.autograd.Function):
                 else:
                     _weight_grad(dy2, x2, n, out=g, accumulate=True)
             if ctx.needs_input_grad[0]:
-                if ctx.input_dtype == torch.float32 and dy2.is_cuda:
+                if dy2.is_cuda and int(dy2.shape[1]) > 0 and is_gb10(dy2.device):
+                    # the GB10: the product in the package's kernel (the module docstring)
+                    from neuronspark.ops.triton.linear_gemm import linear_gemm_dx
+                    if ctx.input_dtype == torch.float32:
+                        dx = linear_gemm_dx(dy2, wb, out_dtype=torch.float32).reshape(ctx.input_shape)
+                    else:
+                        dx = linear_gemm_dx(dy2, wb).reshape(ctx.input_shape).to(ctx.input_dtype)
+                elif ctx.input_dtype == torch.float32 and dy2.is_cuda:
                     dx = torch.mm(dy2, wb, out_dtype=torch.float32).reshape(ctx.input_shape)
                 else:
                     dx = torch.mm(dy2, wb).reshape(ctx.input_shape).to(ctx.input_dtype)
@@ -509,6 +540,12 @@ def _inference(x: torch.Tensor, weight: torch.Tensor, w: Optional[torch.Tensor] 
             x2 = xb.reshape(-1, k)
             if takes(x2, w):
                 return linear_small_n(x2, w).view(*xb.shape[:-1], n)
+        if is_gb10(xb.device):
+            # the GB10: cuBLAS's bf16 GEMM rounds partial sums to bf16 for many shapes there and serves a row by
+            # another kernel as the number of rows changes; the product in the package's kernel of one rounding
+            from neuronspark.ops.triton.linear_gemm import linear_gemm
+            out = linear_gemm(xb, w)
+            return out if int(out.shape[-1]) == n else out[..., :n]
     out = F.linear(xb, w)
     return out if int(out.shape[-1]) == n else out[..., :n]
 

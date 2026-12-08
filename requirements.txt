@@ -1,9 +1,12 @@
-# Runtime set the operators are written for (Blackwell, CUDA 13).
+# Runtime set the operators are written for (NVIDIA B200, GB300 and GB10; CUDA 13).
 # torch 2.9.1 built for CUDA 13.0 comes from the PyTorch wheel index; triton 3.5.1 is the version that wheel pins
 # (the Gluon / TMA kernels use version-specific Triton APIs).
 --extra-index-url https://download.pytorch.org/whl/cu130
 torch==2.9.1
 triton==3.5.1
+# the ptxas that assembles the kernels on the GB300 and the GB10 (their hosts are aarch64)
+nvidia-cuda-nvcc==13.5.37; platform_machine == "aarch64"
+numpy
 safetensors>=0.4
 huggingface_hub>=0.23
 tokenizers>=0.15

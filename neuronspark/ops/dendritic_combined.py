@@ -6,7 +6,7 @@ chunk_size=256) -> xs``:
 
 * ``zxbcdt`` (B, T, 2 d_inner + 2 N + H) bf16 contiguous: the in-projection output, columns z | x B C | dt
   (default configuration: 9216 | 9472 | 144 = 18832); T % chunk_size == 0 (full chunks); the backward needs at least
-  2 chunks (the state gradients ``gluon.dendritic_dstates.dstates_train``; it raises otherwise);
+  2 chunks (the state-gradient kernel; it raises otherwise);
 * ``conv_w`` (d_inner + 2 N, 4) fp32 contiguous (column 3 = lag 0), ``conv_b`` (d_inner + 2 N,) fp32;
 * ``dt_bias``, ``A`` (= -exp(A_log)), ``D`` (H,) fp32; ``theta`` (= floor + softplus(rho)), ``gamma`` (d_inner,) fp32;
 * ``alpha`` the soma surrogate slope (> 0; 8.0 in the default configuration), ``chunk_size`` 256;
@@ -16,10 +16,12 @@ chunk_size=256) -> xs``:
 Forward:
   1. causal conv k4 + SiLU on x|B|C (:mod:`neuronspark.ops.triton.dendritic_conv`), output (B, T, C) bf16 kept;
   2. dt = softplus(dt + dt_bias) and its per-chunk cumsum of dt A (``dendritic_chunk.chunk_dt_cumsum``);
-  3. chunk states + state passing (Gluon ``chunk_states_train``, Blackwell): the passed states (the state entering each
-     chunk) in bf16, read by the chunk scan and kept for the backward's state gradients;
+  3. chunk states + state passing (Gluon ``chunk_states_train`` on a datacenter Blackwell GPU): the passed states (the
+     state entering each chunk) in bf16, read by the chunk scan and kept for the backward's state gradients;
   4. CB = C B^T per chunk (``dendritic_chunk.chunk_cb``, fp32), kept;
-  5. the chunk scan (Gluon ``chunk_scan_fwd_gluon``, Blackwell), y bf16 kept;
+  5. the chunk scan (Gluon ``chunk_scan_fwd_gluon`` on a datacenter Blackwell GPU), y bf16 kept; on the GB10 (no
+     tcgen05 / tensor memory) stages 3 and 5 are one Triton kernel, the prefill's from the zero state with the entering
+     states kept (``dendritic_states.chunk_states_scan_prefill``: the same expressions, operands and rounding points);
   6. gated RMSNorm (unit weight, eps 1e-5) + bipolar soma + gamma (``dendritic_gated_norm.gated_norm_soma_fwd``, the
      row kernel of the prefill read-out): xs, with the norm's rstd and its bf16 output n kept.
 Backward: the soma + gated-norm backward on the kept n (``dendritic_soma.gated_norm_soma_bwd``, dz written into the
@@ -30,9 +32,12 @@ bias gradients from deterministic partial sums).
 Numerics: the composition of the kernels above (each kernel's rounding points are stated in its module docstring); the
 Function as a whole is checked against :func:`dendritic_chunk_scan_soma_ref` with the per-operator tolerance rule of
 :mod:`neuronspark.utils.testing`.  The forward and backward run as ``torch.library`` custom ops
-(``neuronspark::dendritic_chunk_scan_soma_fwd`` / ``_bwd``), opaque to ``torch.compile``.  Requirements: CUDA, Blackwell
-(the Gluon chunk scan), the first call eager (the Gluon work split and the dda tile table are built on the first call; a
-capture raises), autocast-agnostic (every dtype is explicit; the training regime runs it under bf16 autocast).
+(``neuronspark::dendritic_chunk_scan_soma_fwd`` / ``_bwd``), opaque to ``torch.compile``.  Requirements: CUDA and
+either a datacenter Blackwell GPU (compute capability 10.x: the Gluon kernels of the chunk states, the chunk scan and
+the SSD backward; the first call eager -- their work split and the dda tile table are built on the first call, a
+capture raises) or the GB10 (compute capability 12.1: the kernels without tensor memory of
+:mod:`neuronspark.ops.triton.dendritic_states` and :mod:`neuronspark.ops.triton.dendritic_scan`); autocast-agnostic
+(every dtype is explicit; the training regime runs it under bf16 autocast).
 
 Memory kept from forward to backward per call (default configuration, B 8, T 1024): zxbcdt 309 MB (the input), the conv
 output 155 MB, y and n 151 MB each, the bf16 passed states 75.5 MB, CB 8.4 MB, dt / dA_cumsum 4.7 MB each.
@@ -44,7 +49,7 @@ from typing import Dict, Tuple
 import torch
 
 from neuronspark.ops.gluon.dendritic_chunk_scan_fwd import chunk_scan_fwd_gluon
-from neuronspark.ops.triton import require_cuda, require_sm100
+from neuronspark.ops.triton import is_sm100, require_cuda, require_training_gpu
 from neuronspark.ops.triton.dendritic_chunk import chunk_cb, chunk_dt_cumsum
 from neuronspark.ops.triton.dendritic_conv import (_conv_bwd, _conv_fwd, _ensure_stride, dendritic_conv_silu_ref,
                                                    split_dwb)
@@ -53,6 +58,7 @@ from neuronspark.ops.triton.dendritic_gated_norm import BLOCK_N, gated_norm_soma
 from neuronspark.ops.triton.dendritic_glue import bwd_store_glue
 from neuronspark.ops.triton.dendritic_scan import ssd_forward_ref
 from neuronspark.ops.triton.dendritic_soma import _gated_norm_ref, bipolar_release, gated_norm_soma_bwd
+from neuronspark.ops.triton.dendritic_states import chunk_states_scan_prefill
 
 __all__ = ["NORM_EPS", "CHUNK_SIZE", "DendriticChunkScanSomaFn", "dendritic_chunk_scan_soma",
            "dendritic_chunk_scan_soma_ref"]
@@ -111,9 +117,14 @@ def _dendritic_chunk_scan_soma_fwd_op(zxbcdt, conv_w, conv_b, dt_bias, A, D, the
     if B.stride(-1) != 1 or C.stride(-1) != 1 or (x.stride(-1) != 1 and x.stride(1) != 1) or D.stride(-1) != 1:
         raise RuntimeError("neuronspark.dendritic_chunk_scan_soma: x / B / C / D are not in the dendritic-layer layout")
     dA_cumsum, dt_sp = chunk_dt_cumsum(dt, A, chunk_size, dt_bias=dt_bias, softplus=True, dt_limit=_DT_LIMIT)
-    states_passed = chunk_states_train(B, x, dt_sp, dA_cumsum, C.dtype)
-    CB = chunk_cb(C, B, chunk_size)
-    out_x = chunk_scan_fwd_gluon(CB, x, dt_sp, dA_cumsum, C, states_passed, D)
+    if is_sm100(x.device):
+        states_passed = chunk_states_train(B, x, dt_sp, dA_cumsum, C.dtype)
+        CB = chunk_cb(C, B, chunk_size)
+        out_x = chunk_scan_fwd_gluon(CB, x, dt_sp, dA_cumsum, C, states_passed, D)
+    else:
+        # the GB10: the chunk states and the chunk scan in one kernel, from the zero state with the entering states kept
+        CB = chunk_cb(C, B, chunk_size)
+        out_x, states_passed, _ = chunk_states_scan_prefill(B, C, x, dt_sp, dA_cumsum, CB, D, None, keep_states=True)
     x_rms = out_x.view(batch * seqlen, dim)
     z_rms = z.view(batch * seqlen, dim)
     xs, rstd, n = gated_norm_soma_fwd(x_rms, NORM_EPS, z_rms, theta, gamma)
@@ -284,7 +295,7 @@ def dendritic_chunk_scan_soma(zxbcdt: torch.Tensor, conv_w: torch.Tensor, conv_b
     module
     docstring).  Differentiable in every tensor argument."""
     require_cuda(zxbcdt, "dendritic_chunk_scan_soma")
-    require_sm100(zxbcdt.device, "dendritic_chunk_scan_soma")
+    require_training_gpu(zxbcdt.device, "dendritic_chunk_scan_soma")
     _check_call(zxbcdt, conv_w, conv_b, dt_bias, A, D, theta, gamma, alpha, chunk_size)
     return DendriticChunkScanSomaFn.apply(zxbcdt, conv_w, conv_b, dt_bias, A, D, theta, gamma, float(alpha),
                                         int(chunk_size))

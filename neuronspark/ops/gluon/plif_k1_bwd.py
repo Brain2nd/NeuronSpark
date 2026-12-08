@@ -17,7 +17,8 @@ per-lane sums of the parameter gradients:
 Every arithmetic step is one RN inline-PTX operation (helpers in :mod:`neuronspark.ops.gluon._ptx`).  The membrane
 at t = -1 and the gradient of the last membrane are zero (whole rows).  The three sums are kept per thread (a thread
 holds 4 of a tile's 16 rows) and reduced over the tile's rows once, after the last tile.  Launch: 32 lanes per program,
-4 warps, grid cdiv(B * C, 32); requires compute capability 10.x.
+4 warps, grid cdiv(B * C, 32).  The kernel uses no tcgen05 and no tensor memory: it runs on compute capability 10.x
+and on the GB10 (12.1).
 
 Public: :func:`plif_k1_bwd` (custom op ``neuronspark::plif_k1_bwd``) and the pure-torch :func:`plif_k1_bwd_ref`;
 the kernel is checked against the reference with the per-operator tolerance rule of :mod:`neuronspark.utils.testing`.
@@ -39,7 +40,7 @@ from neuronspark.ops.gluon._ptx import (  # noqa: F401  (resolved by the kernel 
     _g_rn_sub,
     _g_sigmoid_rn,
 )
-from neuronspark.ops.triton import require_cuda, require_sm100
+from neuronspark.ops.triton import require_cuda, require_training_gpu
 from neuronspark.ops.triton._ptx import gate_guard
 
 __all__ = ["BWD_TT", "BWD_DEPTH", "BWD_WARPS", "BWD_LANES", "gate_slope_ok", "plif_k1_bwd", "plif_k1_bwd_ref"]
@@ -92,7 +93,7 @@ def _plif_k1_bwd(eta: torch.Tensor, x: torch.Tensor, v_th: torch.Tensor, w_eta: 
     _need(gate_slope_ok(alpha), f"the surrogate slope must satisfy 0 < alpha < 64, got {alpha}")
     for name, t in (("eta", eta), ("x", x), ("v_th", v_th), ("w_eta", w_eta), ("gS", gS)):
         _need(t.device == pre.device, f"{name} is on {t.device}, pre on {pre.device}")
-    require_sm100(pre.device, "plif_k1_bwd")
+    require_training_gpu(pre.device, "plif_k1_bwd")
     dev = pre.device
     gzp = torch.empty((T, B, C), dtype=torch.bfloat16, device=dev)
     gx = torch.empty((T, B, C), dtype=x.dtype, device=dev)

@@ -1,7 +1,8 @@
 """dendritic-layer chunk scan kernels: the chunk-scan forward with TMA loads (inference prefill calls that end in a
-partial chunk; the arithmetic reference of the Gluon forward), the ddA assembly of the training backward (its
-intra-chunk pieces are the Gluon :mod:`neuronspark.ops.gluon.dendritic_dda`) and the float64 references of the chunk
-scan's forward and input backward (the training kernels of both are Gluon:
+partial chunk; the arithmetic reference of the Gluon forward), the chunk scan's input backward of GPUs without tensor
+memory, the ddA assembly of the training backward (its intra-chunk pieces are the Gluon
+:mod:`neuronspark.ops.gluon.dendritic_dda`) and the float64 references of the chunk scan's forward and input backward
+(on a datacenter Blackwell GPU the training kernels of both are Gluon:
 :mod:`neuronspark.ops.gluon.dendritic_chunk_scan_fwd` / :mod:`neuronspark.ops.gluon.dendritic_chunk_scan_dx`).
 
 Internal pieces (not registry ops), all for the dendritic-layer call of the SSD scan (ngroups 1, D of shape (nheads,),
@@ -13,14 +14,37 @@ no z, no seq_idx, dstate <= 128, headdim a power of two):
 
   rounded once to x's dtype; C[m] (1, BM, N), states_h (P, N), CB[m, k] (BM, BK) and x_h[k] (1, BK, P) are loaded
   through TMA descriptors, the k tiles run up to the diagonal under the causal mask.
+* ``chunk_scan_dx_triton(x, dt, dA_cumsum, B, CB, dout, dstates, D, dx) -> (dx, ddt, dD)``: the chunk scan's input
+  backward on the GB10 as a Triton kernel without tcgen05 / tensor memory (the operands, results and expressions of
+  :func:`neuronspark.ops.gluon.dendritic_chunk_scan_dx.chunk_scan_dx_gluon`, its module docstring), per chunk::
+
+      acc[m] = sum_{k >= m} bf16(CB[k, m] ex2ftz(min(dA_k - dA_m, 0) log2 e)) dout_k
+               + exp(min(dA_last - dA_m, 0)) (B_m . dstates^T)
+      dx[m]  = acc[m] dt_m + D dout_m (rounded once),   ddt[m] = sum_p acc[m, p] x[m, p],   dD = sum dout x
+
+  One program per (block of 64 rows m, chunk, head): the inter-chunk product, the intra-chunk sum over the K steps of
+  64 tokens from the diagonal to the chunk's end (accumulated from zero, the causal mask on the diagonal step), their
+  sum, dx, the ddt row sums and the dD row partials (one reduction after the kernel).  Full chunks only.
+* ``dda_triton(x, dt, dA_cumsum, dout, cb) -> (dCB head-split partials, V)``: the intra-chunk dCB / ddA pieces on
+  the GB10 as a Triton kernel without tcgen05 / tensor memory (the operands, results and expressions of
+  :func:`neuronspark.ops.gluon.dendritic_dda.dda_gluon`, its module docstring, with the exponent of every element)::
+
+      g_h[m, n]   = (dout_h[m] . x_h[n]) dt[n] exp(min(dA[m] - dA[n], 0))
+      dCB_s[m, n] = sum_{h in split s} g_h[m, n]  (n <= m),      T_h[m, n] = g_h[m, n] CB[m, n]  (n < m)
+      V_h         = per 32 x 32 sub-tile of the chunk: rs[m] = sum_n T_h[m, n], cs[n] = sum_m T_h[m, n]
+
+  One program per (64 x 64 tile of the chunk, chunk, head split): the heads of the split in order, the dCB tile in
+  registers.
 * ``dda_asm(v) -> ddA_intra`` (b, h, c, chunk) fp32: ddA[k] = sum_{m >= k} sum_{n < k} T[m, n] from the V grid of the
-  Gluon dda kernel.
+  dda kernel.
 
 Numerics: one bf16 rounding of the weighted CB tile before its dot (fp32 accumulation), fp32 elementwise; the ddA
 partial sums are fp32-rounding class.  Checked with the per-operator tolerance rule of :mod:`neuronspark.utils.testing`
 against the references below.
 
-Launch constants: forward (BM 64, BK 32, 4 warps, 3 stages); the ddA assembly 1 warp over the (BS 32, NB 8) V grid.
+Launch constants: forward (BM 64, BK 32, 4 warps, 3 stages); the input backward (BM 64, BK 64, 4 warps, 1 stage); the
+dCB / ddA pieces (tiles of 64, DDA_NSPLIT 6 head splits, 4 warps, 1 stage); the ddA assembly 1 warp over the (BS 32,
+NB 8) V grid.
 TMA descriptors: sm_90+.
 """
 from __future__ import annotations
@@ -36,17 +60,21 @@ import triton.language as tl
 from triton.tools.tensor_descriptor import TensorDescriptor
 
 from neuronspark.ops.triton import require_cuda
+from neuronspark.ops.triton._ptx import _ex2ftz
 from neuronspark.ops.triton.dendritic_states import _chunked, _desc3, _ex2ftz_ref, _exp_f32
 
 __all__ = [
-    "FWD_CFG", "DDA_BS", "DDA_NB", "DDA_ASM_WARPS",
-    "chunk_scan_fwd_tma", "dda_asm",
+    "FWD_CFG", "DX_CFG", "DDA_BS", "DDA_NB", "DDA_ASM_WARPS", "DDA_CFG", "DDA_NSPLIT",
+    "chunk_scan_fwd_tma", "chunk_scan_dx_triton", "dda_triton", "dda_asm",
     "chunk_scan_fwd_tma_ref", "chunk_scan_dx_ref", "dda_ref", "ssd_forward_ref", "softplus_ref",
 ]
 
 # ------------------------------------------------------------------------------------------------ launch constants
 FWD_CFG = (64, 32, 4, 3)            # BM, BK, num_warps, num_stages
+DX_CFG = (64, 64, 4, 1)             # chunk_scan_dx_triton: BM, BK (== BM), num_warps, num_stages
 DDA_BS, DDA_NB = 32, 8              # the V grid of the assembly: sub-tile edge, sub-tiles per chunk side (chunk = BS NB)
+DDA_CFG = (64, 4, 1)                # dda_triton: tile edge (rows m / columns n), num_warps, num_stages
+DDA_NSPLIT = 6                      # dda_triton: head splits per (b, c), the split axis of the dCB partials
 DDA_ASM_WARPS = 1
 
 
@@ -126,6 +154,103 @@ def _fwd_kernel(CBD, XD, X, OUT, DT, DA, CD, SD, D,
     tl.store(OUT + b64 * sob + (t0 + rows)[:, None] * sol + h * soh + cols[None, :], acc, mask=live)
 
 
+@triton.jit
+def _dx_kernel(X, DO, B, CB, DST, DT, DA, D, DX, DDT, DDW, NB, nchunks,
+               sxb, sxl, sdb, sdl, sbb, sbl, sob, sol,
+               H: tl.constexpr, P: tl.constexpr, N: tl.constexpr, CS: tl.constexpr, BM: tl.constexpr,
+               BK: tl.constexpr):
+    # program: rows [m0, m0 + BM) of chunk c of batch row b, head h (the expressions of the Gluon input backward):
+    # the inter-chunk product, the causal intra-chunk sum over the K steps from the diagonal to the chunk's end
+    # (accumulated from zero), their sum, dx rounded once, the ddt row sums and the dD row partials
+    m0 = tl.program_id(0) * BM
+    b = (tl.program_id(1) % NB).to(tl.int64)
+    c = tl.program_id(1) // NB
+    h = tl.program_id(2)
+    mm = m0 + tl.arange(0, BM)
+    kk = tl.arange(0, BK)
+    pp = tl.arange(0, P)
+    nn = tl.arange(0, N)
+    t0 = c * CS
+    tm = (t0 + mm).to(tl.int64)
+    base = ((b * H + h) * nchunks + c) * CS
+    da_m = tl.load(DA + base + mm)
+    # inter-chunk: B_m . dstates_c^T
+    b_rows = tl.load(B + b * sbb + tm[:, None] * sbl + nn[None, :])
+    dst = tl.load(DST + (((b * nchunks + c) * H + h) * P + pp[:, None]) * N + nn[None, :])
+    inter = tl.dot(b_rows, tl.trans(dst))
+    # intra-chunk: sum_{k >= m} bf16(CB[k, m] ex2ftz(min(dA_k - dA_m, 0) log2 e)) dout_k
+    cb_base = CB + ((b * nchunks + c) * CS) * CS
+    dorow = DO + b * sdb + h * P
+    acc = tl.zeros([BM, P], tl.float32)
+    for k0 in range(m0, CS, BK):
+        ks = k0 + kk
+        w = tl.load(cb_base + ks[:, None] * CS + mm[None, :])          # (BK, BM): CB[k, m]
+        da_k = tl.load(DA + base + ks)
+        w = w * _ex2ftz(tl.minimum(da_k[:, None] - da_m[None, :], 0.0) * 1.4426950408889634)
+        w = tl.where(ks[:, None] >= mm[None, :], w, 0.0).to(DO.dtype.element_ty)
+        do_k = tl.load(dorow + (t0 + ks).to(tl.int64)[:, None] * sdl + pp[None, :])
+        acc = tl.dot(tl.trans(w), do_k, acc)
+    da_last = tl.load(DA + base + (CS - 1))
+    acc = acc + inter * tl.exp(tl.minimum(da_last - da_m, 0.0))[:, None]
+    dt_m = tl.load(DT + base + mm)
+    d_h = tl.load(D + h).to(tl.float32)
+    do_m = tl.load(dorow + tm[:, None] * sdl + pp[None, :]).to(tl.float32)
+    x_m = tl.load(X + b * sxb + h * P + tm[:, None] * sxl + pp[None, :]).to(tl.float32)
+    dx = acc * dt_m[:, None] + do_m * d_h
+    tl.store(DX + b * sob + h * P + tm[:, None] * sol + pp[None, :], dx.to(DX.dtype.element_ty))
+    tl.store(DDT + base + mm, tl.sum(acc * x_m, axis=1))
+    tl.store(DDW + base + mm, tl.sum(do_m * x_m, axis=1))
+
+
+@triton.jit
+def _dda_kernel(X, DO, DT, DA, CB, V, DCBP, NBATCH, nchunks, sxb, sxl, sdb, sdl,
+                H: tl.constexpr, P: tl.constexpr, CS: tl.constexpr, BT: tl.constexpr, HPS: tl.constexpr,
+                NSPLIT: tl.constexpr, SUB: tl.constexpr, NB: tl.constexpr):
+    # program: tile (I, J) of BT rows m / columns n of chunk c of batch row b, the heads of split s (the expressions
+    # of the Gluon dda kernel with the exponent of every element): per head g = dout_I x_J^T, its scaling, the split's
+    # dCB sum in head order from zero, T = g CB below the diagonal and its sub-tile row / column sums.  A tile above
+    # the diagonal stores its zero dCB tile.
+    MT: tl.constexpr = CS // BT
+    NS: tl.constexpr = BT // SUB
+    I = tl.program_id(0) // MT
+    J = tl.program_id(0) % MT
+    b = (tl.program_id(1) % NBATCH).to(tl.int64)
+    c = tl.program_id(1) // NBATCH
+    s = tl.program_id(2)
+    lr = tl.arange(0, BT)
+    mm = I * BT + lr
+    nn = J * BT + lr
+    pp = tl.arange(0, P)
+    out = DCBP + (((b * nchunks + c) * NSPLIT + s) * CS + mm[:, None]) * CS + nn[None, :]
+    dcb = tl.zeros([BT, BT], tl.float32)
+    if J <= I:
+        t0 = c * CS
+        tm = (t0 + mm).to(tl.int64)
+        tn = (t0 + nn).to(tl.int64)
+        cbt = tl.load(CB + ((b * nchunks + c) * CS + mm[:, None]) * CS + nn[None, :])
+        low = nn[None, :] <= mm[:, None]
+        strict = nn[None, :] < mm[:, None]
+        for h in range(s * HPS, tl.minimum(s * HPS + HPS, H)):
+            base = ((b * H + h) * nchunks + c) * CS
+            do_m = tl.load(DO + b * sdb + tm[:, None] * sdl + h * P + pp[None, :])
+            x_n = tl.load(X + b * sxb + tn[:, None] * sxl + h * P + pp[None, :])
+            g = tl.dot(do_m, tl.trans(x_n))
+            da_m = tl.load(DA + base + mm)
+            da_n = tl.load(DA + base + nn)
+            dt_n = tl.load(DT + base + nn)
+            g = g * dt_n[None, :] * tl.exp(tl.minimum(da_m[:, None] - da_n[None, :], 0.0))
+            dcb += tl.where(low, g, 0.0)
+            tt = tl.where(strict, g * cbt, 0.0)
+            vb = V + ((b * H + h) * nchunks + c) * (NB * NB * 2 * SUB)
+            for q in tl.static_range(NS):
+                # rs of the sub-tiles of column block q (every row m), cs of the sub-tiles of row block q (every n)
+                rs = tl.sum(tl.where((lr // SUB == q)[None, :], tt, 0.0), axis=1)
+                tl.store(vb + ((I * NS + lr // SUB) * NB + (J * NS + q)) * (2 * SUB) + lr % SUB, rs)
+                cs = tl.sum(tl.where((lr // SUB == q)[:, None], tt, 0.0), axis=0)
+                tl.store(vb + ((I * NS + q) * NB + (J * NS + lr // SUB)) * (2 * SUB) + SUB + lr % SUB, cs)
+    tl.store(out, dcb)
+
+
 # ------------------------------------------------------------------------------------------------ launchers
 def dda_asm(v):
     """The intra-chunk ddA (batch, nheads, nchunks, chunk) fp32 from the V grid of ``gluon.dendritic_dda.dda_gluon``."""
@@ -184,6 +309,97 @@ def chunk_scan_fwd_tma(cb, x, dt, dA_cumsum, C, states, D):
             dt.stride(0), dt.stride(1), dt.stride(2), dA_cumsum.stride(0), dA_cumsum.stride(1), dA_cumsum.stride(2),
             H=nheads, P=headdim, N=dstate, BM=BM, BK=BK, num_warps=nw, num_stages=st)
     return out
+
+
+def chunk_scan_dx_triton(x, dt, dA_cumsum, B, CB, dout, dstates, D, dx=None):
+    """(dx (written into ``dx`` when given), ddt (b, h, c, chunk) fp32, dD (h,) in D's dtype): the chunk scan's input
+    backward on a GPU without tensor memory (module docstring).  The operands and results of
+    :func:`neuronspark.ops.gluon.dendritic_chunk_scan_dx.chunk_scan_dx_gluon`: x / dout (b, l, h, P) bf16 with a
+    contiguous (h, P) part, B (b, l, 1, N) bf16 with unit last stride (any row and batch strides), dt / dA_cumsum
+    (b, h, nc, chunk) fp32 contiguous, CB (b, nc, 1, chunk, chunk) fp32 contiguous, dstates (b, nc, h, P, N) bf16
+    contiguous, D (h,) fp32 contiguous.  Full chunks only (l % chunk == 0); otherwise it raises."""
+    require_cuda(x, "chunk_scan_dx_triton")
+    batch, seqlen, nheads, headdim = x.shape
+    _, _, nchunks, chunk = dt.shape
+    _, _, ngroups, dstate = B.shape
+    BM, BK, nw, st = DX_CFG
+    if (ngroups != 1 or seqlen % chunk or seqlen != nchunks * chunk or chunk % BM or BM != BK or headdim != 64
+            or dstate != 128 or B.shape != (batch, seqlen, 1, dstate) or dt.shape != (batch, nheads, nchunks, chunk)
+            or dA_cumsum.shape != dt.shape or tuple(D.shape) != (nheads,)):
+        raise RuntimeError(f"neuronspark.chunk_scan_dx_triton: shapes x {tuple(x.shape)} B {tuple(B.shape)} dt "
+                           f"{tuple(dt.shape)} dA_cumsum {tuple(dA_cumsum.shape)} D {tuple(D.shape)} (ngroups 1, P 64, "
+                           f"N 128, full chunks only, of a multiple of {BM} tokens)")
+    if x.dtype != torch.bfloat16 or dout.dtype != torch.bfloat16 or B.dtype != torch.bfloat16:
+        raise RuntimeError("neuronspark.chunk_scan_dx_triton: bf16 x, dout and B expected")
+    for t, name in ((x, "x"), (dout, "dout")):
+        if t.shape != (batch, seqlen, nheads, headdim) or t.stride(3) != 1 or t.stride(2) != headdim:
+            raise RuntimeError(f"neuronspark.chunk_scan_dx_triton: {name} shape / strides {tuple(t.shape)} "
+                               f"{tuple(t.stride())}")
+    if B.stride(3) != 1:
+        raise RuntimeError(f"neuronspark.chunk_scan_dx_triton: B strides {tuple(B.stride())}")
+    if CB.shape != (batch, nchunks, 1, chunk, chunk) or not CB.is_contiguous() or CB.dtype != torch.float32:
+        raise RuntimeError("neuronspark.chunk_scan_dx_triton: contiguous fp32 CB (b, nc, 1, chunk, chunk) expected")
+    if (dstates.shape != (batch, nchunks, nheads, headdim, dstate) or not dstates.is_contiguous()
+            or dstates.dtype != torch.bfloat16):
+        raise RuntimeError("neuronspark.chunk_scan_dx_triton: contiguous bf16 dstates (b, nc, h, P, N) expected")
+    for name, t in (("dt", dt), ("dA_cumsum", dA_cumsum), ("D", D)):
+        if not t.is_contiguous() or t.dtype != torch.float32:
+            raise RuntimeError(f"neuronspark.chunk_scan_dx_triton: contiguous fp32 {name} expected, got {t.dtype} "
+                               f"strides {tuple(t.stride())}")
+    dev = x.device
+    if dx is None:
+        dx = torch.empty(batch, seqlen, nheads, headdim, device=dev, dtype=x.dtype)
+    elif dx.shape != x.shape or dx.dtype != x.dtype or dx.stride(3) != 1 or dx.stride(2) != headdim:
+        raise RuntimeError(f"neuronspark.chunk_scan_dx_triton: dx buffer {tuple(dx.shape)} {tuple(dx.stride())}")
+    ddt = torch.empty(batch, nheads, nchunks, chunk, device=dev, dtype=torch.float32)
+    ddw = torch.empty(batch, nheads, nchunks, chunk, device=dev, dtype=torch.float32)
+    grid = (chunk // BM, batch * nchunks, nheads)
+    with torch.cuda.device(dev.index):
+        _dx_kernel[grid](
+            x, dout, B, CB, dstates, dt, dA_cumsum, D, dx, ddt, ddw, batch, nchunks,
+            x.stride(0), x.stride(1), dout.stride(0), dout.stride(1), B.stride(0), B.stride(1),
+            dx.stride(0), dx.stride(1),
+            H=nheads, P=headdim, N=dstate, CS=chunk, BM=BM, BK=BK, num_warps=nw, num_stages=st)
+    dD32 = ddw.sum(dim=(0, 2, 3))
+    return dx, ddt, (dD32 if D.dtype == torch.float32 else dD32.to(D.dtype))
+
+
+def dda_triton(x, dt, dA_cumsum, dout, cb):
+    """(dCB head-split partials (b, nc, DDA_NSPLIT, 1, chunk, chunk) fp32, V (b, h, nc, DDA_NB DDA_NB 2 DDA_BS) fp32):
+    the intra-chunk dCB / ddA pieces on a GPU without tensor memory (module docstring).  The operands and results of
+    :func:`neuronspark.ops.gluon.dendritic_dda.dda_gluon`: x / dout (b, l, h, P) bf16 with a contiguous (h, P) part
+    (any row and batch strides), dt / dA_cumsum (b, h, nc, chunk) fp32 contiguous, cb (b, nc, 1, chunk, chunk) fp32
+    contiguous.  Full chunks of DDA_BS DDA_NB tokens only.  The sub-tiles of V above the diagonal of a chunk that lie
+    in a tile above it are not written (``dda_asm`` does not read them)."""
+    require_cuda(x, "dda_triton")
+    batch, seqlen, nheads, headdim = x.shape
+    _, _, nchunks, chunk = dt.shape
+    BT, nw, st = DDA_CFG
+    if (headdim != 64 or chunk != DDA_BS * DDA_NB or chunk % BT or BT % DDA_BS or seqlen != nchunks * chunk
+            or dout.shape != x.shape or tuple(dA_cumsum.shape) != tuple(dt.shape)
+            or tuple(dt.shape[:2]) != (batch, nheads) or tuple(cb.shape) != (batch, nchunks, 1, chunk, chunk)):
+        raise RuntimeError(f"neuronspark.dda_triton: shapes x {tuple(x.shape)} dout {tuple(dout.shape)} dt "
+                           f"{tuple(dt.shape)} cb {tuple(cb.shape)} (P 64, full chunks of {DDA_BS * DDA_NB})")
+    if x.dtype != torch.bfloat16 or dout.dtype != torch.bfloat16:
+        raise RuntimeError("neuronspark.dda_triton: bf16 x / dout expected")
+    for name, t in (("x", x), ("dout", dout)):
+        if t.stride(3) != 1 or t.stride(2) != headdim:
+            raise RuntimeError(f"neuronspark.dda_triton: {name} strides {tuple(t.stride())}")
+    if (dt.dtype != torch.float32 or dA_cumsum.dtype != torch.float32 or cb.dtype != torch.float32
+            or not dt.is_contiguous() or not dA_cumsum.is_contiguous() or not cb.is_contiguous()):
+        raise RuntimeError("neuronspark.dda_triton: contiguous fp32 dt / dA_cumsum / cb expected")
+    dev = x.device
+    hps = -(-nheads // DDA_NSPLIT)
+    v = torch.empty((batch, nheads, nchunks, DDA_NB * DDA_NB * 2 * DDA_BS), dtype=torch.float32, device=dev)
+    dcbp = torch.empty((batch, nchunks, DDA_NSPLIT, 1, chunk, chunk), dtype=torch.float32, device=dev)
+    mt = chunk // BT
+    with torch.cuda.device(dev.index):
+        _dda_kernel[(mt * mt, batch * nchunks, DDA_NSPLIT)](
+            x, dout, dt, dA_cumsum, cb, v, dcbp, batch, nchunks,
+            x.stride(0), x.stride(1), dout.stride(0), dout.stride(1),
+            H=nheads, P=headdim, CS=chunk, BT=BT, HPS=hps, NSPLIT=DDA_NSPLIT, SUB=DDA_BS, NB=DDA_NB,
+            num_warps=nw, num_stages=st)
+    return dcbp, v
 
 
 # ------------------------------------------------------------------------------------------------ references

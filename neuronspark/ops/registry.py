@@ -87,10 +87,12 @@ _SPECS: List[OpSpec] = [
         doc="xBC (B, T, 9472) bf16 strided view of the projection, conv_w (9472, 4), conv_b (9472,), "
             "tail (B, 9472, 3) fp32 = the previous three inputs"),
     _op("dendritic_chunk_scan_prefill", "neuronspark.ops.dendritic_prefill",
-        "x dt A Bm Cm D dt_bias initial_state * chunk_size",
-        "(y (B, T, 144, 64) bf16, final_state (B, 144, 64, 128) fp32)", "prefill",
+        "x dt A Bm Cm D dt_bias initial_state * chunk_size in_place",
+        "(y (B, T, 144, 64) bf16, final_state (B, 144, 64, 128) fp32; in_place: initial_state, holding the final "
+        "state in its dtype)", "prefill", mutates="initial_state",
         doc="x (B, T, 144, 64) bf16, dt (B, T, 144) bf16, A (144,) fp32, Bm / Cm (B, T, 1, 128) bf16, D (144,), "
-            "dt_bias (144,), initial_state (B, 144, 64, 128) fp32; chunk_size = 256"),
+            "dt_bias (144,), initial_state (B, 144, 64, 128) bf16|fp32 (written only with in_place); chunk_size = "
+            "256"),
     _op("dendritic_gated_norm_soma", _T + "dendritic_gated_norm", "y z theta gamma eps",
         "x (M, 9216) bf16 = bf16(S(n, theta) * gamma), n the bf16 gated RMSNorm (unit weight)", "prefill",
         doc="y (M, 9216) bf16, z (M, 9216) bf16 (strided view of the projection), theta / gamma (9216,) fp32"),

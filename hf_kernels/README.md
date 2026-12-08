@@ -24,7 +24,8 @@ ref = kernel._entrypoint.ref(q, k, gv, cum, beta, qtok, ktok, orders, scale)   #
 ```
 
 The kernels are Triton kernels, compiled for the device at first use.  They are written for NVIDIA GPUs of compute
-capability 10.0 and were run on a B200 with torch 2.9.1 (CUDA 13.0 build) and triton 3.5.1.  A package registers its
+capability 10.0 and were run on a B200 with torch 2.9.1 (CUDA 13.0 build) and triton 3.5.1; the kernels of the GB10
+(compute capability 12.1) are in the `neuronspark` package only.  A package registers its
 `torch.library` operators under an identifier of its own, so it can be loaded beside the `neuronspark` package and
 beside other versions of itself.
 

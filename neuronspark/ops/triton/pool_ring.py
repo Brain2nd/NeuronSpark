@@ -51,7 +51,10 @@ Operators (each: private launcher, ``torch.library`` custom op with a fake, publ
     T >= 64, more pairs (and every value width that is not a multiple of 128): one program per (pair, block of 128
     query rows) over the ring's tiles that hold a valid slot for the block (128 x 128 tiles, the blocks with the most
     slots first): the row max / sum, then the scores again and p times the values, the fp32 accumulator kept on the
-    tensor cores' memory; no scratch.  T < 64: one kernel with 16-row tiles recomputing the scores in the value pass.
+    tensor cores' memory; no scratch.  On the GB10 (no tensor memory, 101,376 B of shared memory per program) this form
+    runs 64 x 64 tiles with the accumulator in registers (the same expressions, the online statistics grouped by
+    another tile size) and takes every call of T >= 64, whatever its pair count.  T < 64: one kernel with 16-row
+    tiles recomputing the scores in the value pass.
     All use ``tl.exp`` (ex2.approx after the log2 e multiply) and one reciprocal per row.  The ring pointer may be any
     int64 (token t of the call is at slot ``(p0 + t) mod W``); an argument whose view spans 2^31 elements or more is
     refused (the kernels address an argument's elements with int32 offsets); a row without a valid slot reads 0.
@@ -75,7 +78,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from neuronspark.ops.triton import require_cuda
+from neuronspark.ops.triton import is_sm100, require_cuda
 from neuronspark.ops.triton._ptx import (  # noqa: F401  (Triton resolves the helpers through this module's globals)
     _add_rn, _div_rn, _mul_rn, _rn_add_f32, _rn_mul_f32, _sub_rn,
 )
@@ -85,7 +88,7 @@ __all__ = [
     "RING_WRITE_ROWS", "RING_WRITE_WARPS", "RECALL_BT", "RECALL_BT_SHORT", "RECALL_BW", "RECALL_WARPS",
     "RECALL_STAGES", "RECALL_STATS_SPLIT", "RECALL_STATS_WARPS", "RECALL_STATS_WARPS_ONE_ROW", "RECALL_STATS_STAGES",
     "RECALL_VALUE_WARPS", "RECALL_VALUE_STAGES", "RECALL_VALUE_BDV",
-    "RECALL_BLOCK_MIN_BG", "RECALL_BLOCK_BT", "RECALL_BLOCK_WARPS", "RECALL_BLOCK_STAGES",
+    "RECALL_BLOCK_MIN_BG", "RECALL_BLOCK_BT", "RECALL_BLOCK_WARPS", "RECALL_BLOCK_STAGES", "RECALL_BLOCK_GB10",
     "ring_read_t1", "ring_read_t1_ref",
     "xq_form_t1", "xq_form_t1_ref", "xq_weight_stack", "xq_head_gain",
     "ring_write_prefill", "ring_write_prefill_ref",
@@ -133,6 +136,13 @@ RECALL_BLOCK_MIN_BG = 24
 RECALL_BLOCK_BT = 128
 RECALL_BLOCK_WARPS = 8
 RECALL_BLOCK_STAGES = 1
+# the same form on the GB10 (compute capability 12.1: the accumulator in registers, 101,376 B of shared memory per
+# program, 48 SMs), where it takes every call of T >= 64 (one form at every pair count and length: the parts of a
+# prefill made in several calls then read the ring with the arithmetic of the one call; against the two-launch form
+# 0.03 ms more on a call of 6 pairs and 64 to 256 tokens, less time from 384 tokens or 8 pairs on): query rows per
+# program, ring slots per tile, warps, stages; its grid has the pairs as the slow dimension (the programs in flight
+# then read few pairs' rings)
+RECALL_BLOCK_GB10 = (64, 64, 8, 1)
 
 _OUT_TL = {torch.float32: tl.float32, torch.bfloat16: tl.bfloat16, torch.float16: tl.float16}
 
@@ -1120,9 +1130,12 @@ def _ring_block_kernel(Q, sq_b, sq_g, sq_t, sq_d, KR, sk_b, sk_h, sk_w, sk_d, GV
                         OUT, so_t, so_b, so_c, scale, T, W, G, HR,
                         M0, M1, M2, M3, sm_b, sm_t, sm_w, BETA, sbe_n, sbe_h,
                         XQ: tl.constexpr, DK: tl.constexpr, DV: tl.constexpr,
-                        BT: tl.constexpr, BW: tl.constexpr, N_IND: tl.constexpr, OUT_DTYPE: tl.constexpr):
+                        BT: tl.constexpr, BW: tl.constexpr, N_IND: tl.constexpr, OUT_DTYPE: tl.constexpr,
+                        PAIR_MAJOR: tl.constexpr):
     """The recall of one query block in one program (the calls of RECALL_BLOCK_MIN_BG (row, head) pairs and more),
-    program (b g, query block; the blocks with the most slots first), over the ring's tiles between the first and the
+    program (b g, query block; the blocks with the most slots first) -- with PAIR_MAJOR the grid is (query block, b g):
+    the blocks of a pair are launched together, so the programs in flight read few pairs' rings -- over the ring's
+    tiles between the first and the
     last that hold a valid slot for the block (ring order ending at the tile of the block's newest slot; the bounds
     from the clocks, every slot inside them still masked by its own clock and causality).  Pass 1: per tile the logits
     x and the online row max m / sum l.  Pass 2: the logits again, p = bf16(exp(x - m) * (1 / l)) (the normalised
@@ -1130,8 +1143,12 @@ def _ring_block_kernel(Q, sq_b, sq_g, sq_t, sq_d, KR, sk_b, sk_h, sk_w, sk_d, GV
     fp32; out = bf16(acc) (0 for a row without a valid slot).  No scratch: the scores are formed twice, by the same
     helper on the same operands (the same instruction sequence, so pass 2 reads the logits pass 1 took the maximum
     of), and the accumulator is only the product's (it is never rescaled)."""
-    pbg = tl.program_id(0)
-    pt = tl.num_programs(1) - 1 - tl.program_id(1)
+    if PAIR_MAJOR:
+        pbg = tl.program_id(1)
+        pt = tl.num_programs(0) - 1 - tl.program_id(0)
+    else:
+        pbg = tl.program_id(0)
+        pt = tl.num_programs(1) - 1 - tl.program_id(1)
     b = pbg // G
     g = pbg % G
     if XQ:
@@ -1270,13 +1287,21 @@ def _ring_recall_prefill_fwd(q4: torch.Tensor, k_ring: torch.Tensor, gv_ring: to
     gs = (gv_ring, gv_ring.stride(0), gv_ring.stride(1), gv_ring.stride(2), gv_ring.stride(3))
     cs = (ct, sct[0], sct[1], sct[2], cum_ring, cum_ring.stride(0), cum_ring.stride(1), cum_ring.stride(2))
     inds = (mlist[0], mlist[1], mlist[2], mlist[3], sm[0], sm[1], sm[2], be, sbe[0], sbe[1])
-    if T >= RECALL_BT and (B * G >= RECALL_BLOCK_MIN_BG or dv % RECALL_VALUE_BDV):
+    sm100 = is_sm100(dev)
+    if sm100:
+        blk_bt, blk_bw, blk_warps, blk_stages = RECALL_BLOCK_BT, BW, RECALL_BLOCK_WARPS, RECALL_BLOCK_STAGES
+        block = B * G >= RECALL_BLOCK_MIN_BG
+    else:
+        blk_bt, blk_bw, blk_warps, blk_stages = RECALL_BLOCK_GB10
+        block = True
+    if T >= RECALL_BT and (block or dv % RECALL_VALUE_BDV):
         # one program per query block: the row statistics, then the scores again and the values (also every call
         # whose value width the value launch's column blocks do not divide)
-        _ring_block_kernel[(B * G, triton.cdiv(T, RECALL_BLOCK_BT))](
+        nblk = triton.cdiv(T, blk_bt)
+        _ring_block_kernel[(B * G, nblk) if sm100 else (nblk, B * G)](
             *qs, *ks, *gs, *cs, p0, out, out.stride(0), out.stride(1), out.stride(2), float(scale), T, W, G, int(hr),
-            *inds, XQ=bool(xq), DK=dk, DV=dv, BT=RECALL_BLOCK_BT, BW=BW, N_IND=n_ind, OUT_DTYPE=_OUT_TL[out_dtype],
-            num_warps=RECALL_BLOCK_WARPS, num_stages=RECALL_BLOCK_STAGES, enable_fp_fusion=False)
+            *inds, XQ=bool(xq), DK=dk, DV=dv, BT=blk_bt, BW=blk_bw, N_IND=n_ind, OUT_DTYPE=_OUT_TL[out_dtype],
+            PAIR_MAJOR=not sm100, num_warps=blk_warps, num_stages=blk_stages, enable_fp_fusion=False)
     elif T >= RECALL_BT:
         # two launches: statistics (no accumulator) and values
         BT = RECALL_BT

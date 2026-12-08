@@ -25,7 +25,7 @@ RoPE band of the last head, ``cum`` fp32 (T, B, H) clocks, ``beta`` (len(orders)
 (fp32).
 
 One autograd Function: the formation kernels of :mod:`neuronspark.ops.triton.pool_pack` write the read's operands in
-its layouts, the Gluon read kernels follow; the backward hands the read's fp32 query / key gradients to the formation
+its layouts, the read kernels of the device follow; the backward hands the read's fp32 query / key gradients to the formation
 backward without an autograd edge (nothing is rounded in between).  The read runs with one key slot per query head
 (the last head's keys, tagged values, clock and beta repeated for its M extra queries; their gradients summed), which
 gives the key-major backward kernels CTAs of equal length.  :func:`pool_attend_ref` is the definition: the
@@ -39,9 +39,8 @@ import torch
 import torch.nn.functional as F
 
 from neuronspark.modules.rope import apply_rope_interleaved_ref
-from neuronspark.ops.gluon.pool_read_fwd import pool_read_fwd_gluon
-from neuronspark.ops.pool_read import NB, _by_head_row, _ordmask, pool_read_ref, read_backward
-from neuronspark.ops.triton import require_cuda
+from neuronspark.ops.pool_read import NB, _by_head_row, _ordmask, pool_read_ref, read_backward, read_forward
+from neuronspark.ops.triton import require_cuda, require_training_gpu
 from neuronspark.ops.triton.pool_pack import (
     NORM_EPS,
     PSI_CLAMP,
@@ -86,7 +85,7 @@ class PoolAttendFn(torch.autograd.Function):
         cum_t = cum_t.reshape(B * (H + M), T).contiguous()
         ktok_t = _by_head_row(ktok.permute(1, 0, 2))
         ordmask = _ordmask(orders)
-        out, out32, lse = pool_read_fwd_gluon(q16, k16, gv, cum_t, ktok_t, qtok, slots, ordmask, scale)
+        out, out32, lse = read_forward(q16, k16, gv, cum_t, ktok_t, qtok, slots, ordmask, scale)
         heads, xr = read_unpack(out, H)
         ctx.save_for_backward(q, k, gate, v, gain, wbias, psi, cos, sin, qn, kn, q16, k16, gv, cum_t, slots, qtok, ktok,
                               ktok_t, out32, lse, *xq)
@@ -124,6 +123,7 @@ class PoolAttendFn(torch.autograd.Function):
 
 def _check(q, k, gate, v, gain, wbias, xq, psi, cos, sin, cum, beta, qtok, ktok, orders) -> Tuple[int, int, int, int]:
     require_cuda(q, "pool_attend")
+    require_training_gpu(q.device, "pool_attend")
     T, B, D = (int(s) for s in q.shape)
     if not (isinstance(gain, torch.Tensor) and gain.dim() == 1 and gain.dtype == torch.bfloat16):
         raise RuntimeError("neuronspark.pool_attend: gain must be a bf16 (H,) tensor")

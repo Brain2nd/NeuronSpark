@@ -3,7 +3,8 @@ started from the carried state.
 
 Op (registry name ``dendritic_chunk_scan_prefill``; inference prefill, no autograd)::
 
-    y, final_state = dendritic_chunk_scan_prefill(x, dt, A, Bm, Cm, D, dt_bias, initial_state, chunk_size=256)
+    y, final_state = dendritic_chunk_scan_prefill(x, dt, A, Bm, Cm, D, dt_bias, initial_state, chunk_size=256,
+                                                  in_place=False)
 
 * ``x``   (B, T, H, P) bf16 -- the conv output's x channels, a view whose (H, P) part is contiguous (row stride free);
 * ``dt``  (B, T, H)    bf16 -- the raw step sizes, any strides (the strided slice of the in-projection);
@@ -12,7 +13,11 @@ Op (registry name ``dendritic_chunk_scan_prefill``; inference prefill, no autogr
 * ``initial_state`` (B, H, P, N) fp32 or bf16 -- the carried compartments in the cache's storage dtype (the state-passing
   kernel widens a bf16 state to fp32 on load: the same values as an upcast copy);
 * returns ``y`` (B, T, H, P) bf16 contiguous and ``final_state`` (B, H, P, N) fp32 (the caller stores it back in
-  the cache's state dtype: one rounding per call for a bf16 state).
+  the cache's state dtype: one rounding per call for a bf16 state);
+* ``in_place=True``: the final state is stored in ``initial_state`` in its dtype -- the values of
+  ``initial_state.copy_(final_state)``, one rounding of the fp32 state for a bf16 state -- and ``initial_state`` is
+  the second result (the layer's prefill: the cache's state is advanced by the operator; on the GB10 the kernel
+  writes it, elsewhere the operator makes that copy).
 
 Default configuration: H 144, P 64, N 128, chunk 256.  The math, per head h, soma p, compartment n and step t (``dt_t =
 softplus(dt_raw + dt_bias)`` clamped to [0, inf), ``a_t = exp(dt_t A)``)::
@@ -24,21 +29,28 @@ evaluated chunk-wise (in this order, each piece one kernel launch):
 
 1. :func:`neuronspark.ops.triton.dendritic_chunk.chunk_dt_cumsum`: dt (softplus, clamp) and the per-chunk inclusive
    cumsum of ``dt A`` (fp32);
-2. ``chunk_states_prefill``: each chunk's own end state ``sum_s exp(dA_end - dA_s) dt_s x_s B_s^T`` (fp32, on chip)
-   and the states entering each chunk, ``s_c = exp(dA_chunk_end) s_{c-1} + chunk_state_c`` from ``initial_state`` in
-   fp32, stored bf16 (C's dtype) for the scan, and the final state in fp32, in one kernel;
+2. the chunk states and their passing: each chunk's own end state ``sum_s exp(dA_end - dA_s) dt_s x_s B_s^T`` (fp32,
+   on chip) and the states entering each chunk, ``s_c = exp(dA_chunk_end) s_{c-1} + chunk_state_c`` from
+   ``initial_state`` in fp32, rounded to bf16 (C's dtype) for the scan, and the final state in fp32 -- on a datacenter
+   Blackwell GPU the Gluon kernel of :mod:`neuronspark.ops.gluon.dendritic_chunk_states`;
 3. :func:`neuronspark.ops.triton.dendritic_chunk.chunk_cb`: CB = C B^T per chunk (fp32);
 4. the chunk-scan forward: ``y[m] = exp(dA_m) C_m s_c^T + sum_{k <= m} bf16(CB[m, k] exp(min(dA_m - dA_k, 0)) dt_k)
-   x_k + D x_m``, rounded once to bf16 -- for T a multiple of the chunk size the persistent warp-specialised Gluon
-   kernel (:func:`neuronspark.ops.gluon.dendritic_chunk_scan_fwd.chunk_scan_fwd_gluon`, whole chunks only), otherwise
-   the tensor-descriptor kernel (:func:`neuronspark.ops.triton.dendritic_scan.chunk_scan_fwd_tma`).
+   x_k + D x_m``, rounded once to bf16 -- on a datacenter Blackwell GPU, for T a multiple of the chunk size, the
+   persistent warp-specialised Gluon kernel
+   (:func:`neuronspark.ops.gluon.dendritic_chunk_scan_fwd.chunk_scan_fwd_gluon`, whole chunks only); for a partial
+   last chunk the tensor-descriptor kernel (:func:`neuronspark.ops.triton.dendritic_scan.chunk_scan_fwd_tma`).
+
+On the GB10 stages 2 and 4 are one kernel, launched after stage 3
+(:func:`neuronspark.ops.triton.dendritic_states.chunk_states_scan_prefill`: the same expressions without tcgen05 /
+tensor memory; one program per (batch row, head) walks the chunks, so that x is read once and the entering states do
+not pass through the memory).
 
 Launch configurations: those of :mod:`neuronspark.ops.triton.dendritic_chunk` (stages 1 and 3), chunk states + passing
-(BN 64, BK 32, 4 warps, 4 stages), chunk scan
+(the launch constants of :mod:`neuronspark.ops.gluon.dendritic_chunk_states`), chunk scan
 Gluon (the launch constants of :mod:`neuronspark.ops.gluon.dendritic_chunk_scan_fwd`: BM = BK 64, 2 heads per item, x
 ring 2, accumulator buffers 2, 4 warps per compute partition, work-split cost 3.0, registers 48 / 128, dA / dt ring 2,
 no K-step prefetch, P ring 3, states ring 1, 4 columns per thread group; grid = #SM) or TMA (BM 64, BK 32, 4 warps, 3
-stages); none is tuned at run time.
+stages), the GB10's one kernel (row blocks of 64, K steps of 64 tokens, 4 warps, 1 stage); none is tuned at run time.
 
 Numerics.  The rounding points: the chunk states summed in fp32 over K steps of 64 tokens (the fp32 scaled x as two bf16
 parts, 16 significant bits) and passed in fp32, the states entering each chunk rounded to bf16
@@ -51,8 +63,10 @@ another association (the rule class).  A partial last chunk is supported (by the
 per-operator tolerance rule of :mod:`neuronspark.utils.testing`, each kernel against the references below.
 
 Contract (anything else raises): CUDA tensors on one device of a datacenter Blackwell GPU (compute capability 10.x: TMA
-descriptors, tcgen05 / TMEM); the dtypes and shapes above with ngroups 1, N in {64, 128}, P in {16, 32, 64, 128}
-(P <= 64 and H even when T is a multiple of 256: the Gluon kernel's two heads per item in tensor memory),
+descriptors, tcgen05 / TMEM) or of the GB10 (compute capability 12.1: TMA descriptors); the dtypes and shapes above
+with ngroups 1, N in {64, 128}, P in {16, 32, 64, 128}
+(on a datacenter Blackwell GPU P <= 64 and H even when T is a multiple of 256: the Gluon kernel's two heads per item in
+tensor memory),
 ``chunk_size`` 256, any number of chunks per call; ``x`` with a contiguous (H, P) part (or a non-unit last
 stride, which is copied); ``initial_state`` fp32 or bf16.  For whole-chunk calls an ``x`` / ``Cm`` whose
 batch stride is not T times its row stride (a time slice of a longer buffer) is copied to the standard layout first
@@ -76,10 +90,11 @@ import torch
 import torch.nn.functional as F
 
 from neuronspark.ops.gluon.dendritic_chunk_scan_fwd import chunk_scan_fwd_gluon
-from neuronspark.ops.triton import require_cuda, require_sm100
+from neuronspark.ops.triton import is_sm100, require_cuda, require_inference_gpu
 from neuronspark.ops.triton.dendritic_chunk import chunk_cb, chunk_dt_cumsum
-from neuronspark.ops.gluon.dendritic_chunk_states import chunk_states_prefill
+from neuronspark.ops.gluon.dendritic_chunk_states import chunk_states_prefill as chunk_states_prefill_gluon
 from neuronspark.ops.triton.dendritic_scan import chunk_scan_fwd_tma
+from neuronspark.ops.triton.dendritic_states import chunk_states_scan_prefill
 
 __all__ = [
     "CHUNK_SIZE",
@@ -113,12 +128,14 @@ def _rows_packed(t: torch.Tensor) -> torch.Tensor:
 
 def _prefill_stages(x: torch.Tensor, dt: torch.Tensor, A: torch.Tensor, Bm: torch.Tensor, Cm: torch.Tensor,
                     D: torch.Tensor, dt_bias: torch.Tensor, initial_state: torch.Tensor,
-                    chunk_size: int) -> Dict[str, torch.Tensor]:
-    """The four stages of the module docstring (operands checked by the caller), the chunk-scan forward routed by the
-    call's length.  Returns every
+                    chunk_size: int, keep_states: bool = False, in_place: bool = False) -> Dict[str, torch.Tensor]:
+    """The four stages of the module docstring (operands checked by the caller), stages 2 and 4 routed by the device
+    and the call's length.  Returns every
     stage's result: ``dt_out`` / ``dA_cumsum`` (B, H, nchunks, chunk) fp32 (stage 1), ``states`` (B, nchunks, H, P, N)
     in Cm's dtype (the states entering each chunk) and ``final_state`` (B, H, P, N) fp32 (stage 2), ``CB`` (B,
-    nchunks, 1, chunk, chunk) fp32 (stage 3) and ``y`` (B, T, H, P) in x's dtype (stage 4)."""
+    nchunks, 1, chunk, chunk) fp32 (stage 3) and ``y`` (B, T, H, P) in x's dtype (stage 4).  On the GB10 ``states``
+    is ``None`` unless ``keep_states`` (the same kernel then also writes them; y and the final state are the same
+    values).  ``in_place``: ``final_state`` is ``initial_state``, holding the final state in its dtype."""
     batch, seqlen, nheads, headdim = x.shape
     # layout rules: copies only for operands without a unit inner stride (a layout change only, the same values; the
     # chunk-state kernel reads x by descriptor rows, which need the unit last stride)
@@ -135,12 +152,22 @@ def _prefill_stages(x: torch.Tensor, dt: torch.Tensor, A: torch.Tensor, Bm: torc
         dt_out = dt_out.contiguous()
     if not dA_cumsum.is_contiguous():
         dA_cumsum = dA_cumsum.contiguous()
-    states, final_state = chunk_states_prefill(Bm, x, dt_out, dA_cumsum, initial_state, Cm.dtype)
+    if not is_sm100(x.device):
+        # the GB10: stages 2 and 4 in one kernel (the entering states are written only for the stage tensors)
+        CB = chunk_cb(Cm, Bm, chunk_size)
+        out, states, final_state = chunk_states_scan_prefill(Bm, Cm, x, dt_out, dA_cumsum, CB, D, initial_state,
+                                                             keep_states=keep_states, in_place=in_place)
+        return {"dt_out": dt_out, "dA_cumsum": dA_cumsum, "states": states, "final_state": final_state, "CB": CB,
+                "y": out}
+    states, final_state = chunk_states_prefill_gluon(Bm, x, dt_out, dA_cumsum, initial_state, Cm.dtype)
     CB = chunk_cb(Cm, Bm, chunk_size)
     if seqlen % chunk_size == 0:
         out = chunk_scan_fwd_gluon(CB, _rows_packed(x), dt_out, dA_cumsum, _rows_packed(Cm), states, D)
     else:
         out = chunk_scan_fwd_tma(CB, x, dt_out, dA_cumsum, Cm, states, D)
+    if in_place:
+        initial_state.copy_(final_state)
+        final_state = initial_state
     return {"dt_out": dt_out, "dA_cumsum": dA_cumsum, "states": states, "final_state": final_state, "CB": CB,
             "y": out}
 
@@ -170,6 +197,22 @@ def _dendritic_chunk_scan_prefill_fake(x, dt, A, Bm, Cm, D, dt_bias, initial_sta
             torch.empty((batch, nheads, headdim, dstate), dtype=torch.float32, device=x.device))
 
 
+@torch.library.custom_op(
+    "neuronspark::dendritic_chunk_scan_prefill_state", mutates_args=("state",),
+    schema="(Tensor x, Tensor dt, Tensor A, Tensor Bm, Tensor Cm, Tensor D, Tensor dt_bias, Tensor(a!) state, "
+           "int chunk_size) -> Tensor")
+def _dendritic_chunk_scan_prefill_state_op(x, dt, A, Bm, Cm, D, dt_bias, state, chunk_size):
+    """y (B, T, H, P) in x's dtype, contiguous; ``state`` (B, H, P, N) fp32 or bf16 read as the initial state and
+    left holding the final state in its dtype"""
+    return _prefill_stages(x, dt, A, Bm, Cm, D, dt_bias, state, int(chunk_size), in_place=True)["y"]
+
+
+@_dendritic_chunk_scan_prefill_state_op.register_fake
+def _dendritic_chunk_scan_prefill_state_fake(x, dt, A, Bm, Cm, D, dt_bias, state, chunk_size):
+    batch, seqlen, nheads, headdim = x.shape
+    return torch.empty((batch, seqlen, nheads, headdim), dtype=x.dtype, device=x.device)
+
+
 # ------------------------------------------------------------------------------------------------ checks
 def _fail(msg: str) -> None:
     raise RuntimeError(f"neuronspark.dendritic_chunk_scan_prefill: {msg}")
@@ -185,7 +228,7 @@ def _check_operands(x, dt, A, Bm, Cm, D, dt_bias, initial_state, chunk_size) -> 
     for name, t in tensors:
         if t.device != x.device:
             _fail(f"{name} is on {t.device}, x on {x.device} (one device expected)")
-    require_sm100(x.device, "dendritic_chunk_scan_prefill")
+    require_inference_gpu(x.device, "dendritic_chunk_scan_prefill")
     if isinstance(chunk_size, bool) or int(chunk_size) != CHUNK_SIZE:
         _fail(f"chunk_size must be {CHUNK_SIZE} (the launch configurations are fixed for it), got {chunk_size!r}")
     if x.dim() != 4 or dt.dim() != 3 or Bm.dim() != 4 or Cm.dim() != 4:
@@ -202,7 +245,8 @@ def _check_operands(x, dt, A, Bm, Cm, D, dt_bias, initial_state, chunk_size) -> 
         _fail(f"dt must be ({batch}, {seqlen}, {nheads}), got {tuple(dt.shape)}")
     if headdim not in _HEADDIMS or dstate not in _DSTATES:
         _fail(f"head width P {headdim} (one of {_HEADDIMS}) and state width N {dstate} (one of {_DSTATES}) expected")
-    if seqlen % CHUNK_SIZE == 0 and (headdim > _GLUON_MAX_HEADDIM or nheads % _GLUON_HEADS_PER_ITEM):
+    if is_sm100(x.device) and seqlen % CHUNK_SIZE == 0 and (headdim > _GLUON_MAX_HEADDIM
+                                                            or nheads % _GLUON_HEADS_PER_ITEM):
         _fail(f"a whole-chunk call (T = {seqlen}) needs P <= {_GLUON_MAX_HEADDIM} and H a multiple of "
               f"{_GLUON_HEADS_PER_ITEM} (the Gluon chunk scan), got P {headdim} H {nheads}")
     for name, t in (("x", x), ("dt", dt), ("Bm", Bm), ("Cm", Cm)):
@@ -226,11 +270,16 @@ def _check_operands(x, dt, A, Bm, Cm, D, dt_bias, initial_state, chunk_size) -> 
 # ------------------------------------------------------------------------------------------------ public function
 def dendritic_chunk_scan_prefill(x: torch.Tensor, dt: torch.Tensor, A: torch.Tensor, Bm: torch.Tensor, Cm: torch.Tensor,
                           D: torch.Tensor, dt_bias: torch.Tensor, initial_state: torch.Tensor, *,
-                          chunk_size: int = CHUNK_SIZE) -> Tuple[torch.Tensor, torch.Tensor]:
+                          chunk_size: int = CHUNK_SIZE, in_place: bool = False) -> Tuple[torch.Tensor, torch.Tensor]:
     """``(y (B, T, H, P) bf16 contiguous, final_state (B, H, P, N) fp32)``: the dendritic-layer prefill scan from
     ``initial_state`` (see the module docstring for shapes, layouts and the numerics contract).  No autograd; the
-    inputs are not modified."""
+    inputs are not modified, unless ``in_place``: then ``initial_state`` takes the final state in its dtype and is
+    the second result."""
     _check_operands(x, dt, A, Bm, Cm, D, dt_bias, initial_state, chunk_size)
+    if in_place:
+        y = torch.ops.neuronspark.dendritic_chunk_scan_prefill_state(x, dt, A, Bm, Cm, D, dt_bias, initial_state,
+                                                                     int(chunk_size))
+        return y, initial_state
     y, final_state = torch.ops.neuronspark.dendritic_chunk_scan_prefill(x, dt, A, Bm, Cm, D, dt_bias, initial_state,
                                                                   int(chunk_size))
     return y, final_state
@@ -247,7 +296,7 @@ def dendritic_prefill_stage_tensors(x: torch.Tensor, dt: torch.Tensor, A: torch.
     operator
     of the model.  No autograd; the inputs are not modified."""
     _check_operands(x, dt, A, Bm, Cm, D, dt_bias, initial_state, chunk_size)
-    return _prefill_stages(x, dt, A, Bm, Cm, D, dt_bias, initial_state, int(chunk_size))
+    return _prefill_stages(x, dt, A, Bm, Cm, D, dt_bias, initial_state, int(chunk_size), keep_states=True)
 
 
 # ------------------------------------------------------------------------------------------------ references
@@ -400,14 +449,20 @@ def dendritic_prefill_chunk_scan_ref(x: torch.Tensor, Cm: torch.Tensor, D: torch
 
 def dendritic_chunk_scan_prefill_ref(x: torch.Tensor, dt: torch.Tensor, A: torch.Tensor, Bm: torch.Tensor,
                               Cm: torch.Tensor, D: torch.Tensor, dt_bias: torch.Tensor, initial_state: torch.Tensor,
-                              *, chunk_size: int = CHUNK_SIZE) -> Tuple[torch.Tensor, torch.Tensor]:
+                              *, chunk_size: int = CHUNK_SIZE, in_place: bool = False
+                              ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Pure torch, the whole prefill scan (the registered reference, same parameters as the op): the chunked
     composition with its bf16 rounding points:
     :func:`dendritic_prefill_chunk_quantities_ref`, :func:`dendritic_prefill_states_ref` (states in Cm's dtype),
     :func:`dendritic_prefill_chunk_scan_ref`.  Chained on its own intermediates it differs from the op in the fp32
     association of the reductions before the rounding points (see :func:`dendritic_prefill_chunk_scan_ref`); the
     operator
-    test compares the op stage by stage.  Returns ``(y in x's dtype, final_state fp32)``.  No kernel; any device."""
+    test compares the op stage by stage.  Returns ``(y in x's dtype, final_state fp32)``; with ``in_place`` the
+    final state is stored in ``initial_state`` in its dtype, which is the second result.  No kernel; any device."""
     dt_out, dA_cumsum, CB = dendritic_prefill_chunk_quantities_ref(dt, A, Bm, Cm, dt_bias, chunk_size=chunk_size)
     states, final_state = dendritic_prefill_states_ref(x, Bm, initial_state, dt_out, dA_cumsum, out_dtype=Cm.dtype)
-    return dendritic_prefill_chunk_scan_ref(x, Cm, D, dt_out, dA_cumsum, CB, states), final_state
+    y = dendritic_prefill_chunk_scan_ref(x, Cm, D, dt_out, dA_cumsum, CB, states)
+    if in_place:
+        initial_state.copy_(final_state)
+        final_state = initial_state
+    return y, final_state

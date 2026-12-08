@@ -13,9 +13,12 @@ dD, ddt_bias (h,) fp32. Whole chunks only (l % chunk == 0, the training regime; 
 whole-chunk Gluon kernel): otherwise it raises.
 
 The sequence (each step's order and operands are fixed):
-  1. ``gluon.dendritic_dstates.dstates_train``: dstates (bf16), the state-passing ddA workspace; 2. ``gluon.dendritic_chunk_scan_dx.chunk_scan_dx_gluon``: dx, ddt (fp32 per position), dD; 3.
+  1. ``gluon.dendritic_dstates.dstates_train`` (on the GB10 ``dendritic_states.dstates_triton``): dstates (bf16), the
+  state-passing ddA workspace; 2. ``gluon.dendritic_chunk_scan_dx.chunk_scan_dx_gluon`` (on the GB10
+  ``dendritic_scan.chunk_scan_dx_triton``): dx, ddt (fp32 per position), dD; 3.
   ``dendritic_states.db_tma`` / ``dc_tma``: dB / dC head-split partials and the ddA_next / ddA_prev workspaces; 4.
-  ``gluon.dendritic_dda.dda_gluon``: dCB head-split partials and the V grid of the intra-chunk ddA; 5. ``splits_sum``:
+  ``gluon.dendritic_dda.dda_gluon`` (on the GB10 ``dendritic_scan.dda_triton``): dCB head-split partials and the V
+  grid of the intra-chunk ddA; 5. ``splits_sum``:
   dB, dC, dCB = sums over the head-split axis (one launch); 6. ``dendritic_chunk.chunk_cb_bwd`` twice: dB += dCB^T C,
   dC += dCB B (dot operands bf16: the fp32 dCB is rounded to bf16 for the dot, fp32 accumulation + residual, bf16
   store into the given buffers);
@@ -41,13 +44,14 @@ import torch
 import triton
 import triton.language as tl
 
-from neuronspark.ops.triton import require_cuda
+from neuronspark.ops.triton import is_sm100, require_cuda
 from neuronspark.ops.triton.dendritic_chunk import chunk_cb_bwd, chunk_dt_cumsum_bwd
 from neuronspark.ops.gluon.dendritic_chunk_scan_dx import chunk_scan_dx_gluon
 from neuronspark.ops.gluon.dendritic_dda import dda_gluon
-from neuronspark.ops.triton.dendritic_scan import chunk_scan_dx_ref, dda_asm, dda_ref, softplus_ref
+from neuronspark.ops.triton.dendritic_scan import (
+    chunk_scan_dx_ref, chunk_scan_dx_triton, dda_asm, dda_ref, dda_triton, softplus_ref)
 from neuronspark.ops.gluon.dendritic_dstates import dstates_train, dstates_train_ref
-from neuronspark.ops.triton.dendritic_states import _chunked, db_tma, db_tma_ref, dc_tma, dc_tma_ref
+from neuronspark.ops.triton.dendritic_states import _chunked, db_tma, db_tma_ref, dc_tma, dc_tma_ref, dstates_triton
 
 __all__ = ["bwd_store_glue", "bwd_store_glue_ref", "splits_sum", "ddA_combine", "chunk_cumsum_bwd"]
 
@@ -206,13 +210,14 @@ def bwd_store_glue(dout, x, dt_raw, A, B, C, chunk_size, D, dt_bias, dx, ddt, dB
     headdim = int(x.shape[-1])
     dB_given, dC_given, ddt_given = dB, dC, ddt
     dt = dt_sp
+    sm100 = is_sm100(dout.device)                          # otherwise the GB10: the kernels without tensor memory
     # dstates GEMM + both state-passing passes
-    dstates, ws_sp, nv_sp = dstates_train(states_passed, dA_cumsum, dout, C, x.dtype)
+    dstates, ws_sp, nv_sp = (dstates_train if sm100 else dstates_triton)(states_passed, dA_cumsum, dout, C, x.dtype)
     dstates = dstates.unflatten(-1, (headdim, dstate))
-    dx, ddt, dD = chunk_scan_dx_gluon(x, dt, dA_cumsum, B, CB, dout, dstates, D, dx)
+    dx, ddt, dD = (chunk_scan_dx_gluon if sm100 else chunk_scan_dx_triton)(x, dt, dA_cumsum, B, CB, dout, dstates, D, dx)
     dB_p, ws_db, nt_db = db_tma(x, dt, dA_cumsum, dstates, B, ngroups)
     dC_p, ws_dc, nt_dc = dc_tma(states_passed, dA_cumsum, dout, C, ngroups)
-    dcb_p, ddA_v = dda_gluon(x, dt, dA_cumsum, dout, CB)
+    dcb_p, ddA_v = (dda_gluon if sm100 else dda_triton)(x, dt, dA_cumsum, dout, CB)
     dB, dC, dCB = splits_sum((dB_p, 2), (dC_p, 2), (dcb_p, 2))
     dCB = dCB.to(CB.dtype)
     chunk_cb_bwd(C, dCB, residual=dB, out=dB_given)

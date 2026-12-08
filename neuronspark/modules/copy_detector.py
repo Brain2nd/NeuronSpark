@@ -24,6 +24,15 @@ cache started with the batch).  A prefill call (T >= 2) forms and reduces the sc
 the score dot at ``tf32x3`` precision); a decode step (T == 1) runs ``copy_stats_step``
 (:mod:`neuronspark.ops.triton.copy_step`: the token's operand written and scored over ring tiles in parallel, the
 partial statistics merged).  ``impl="ref"`` takes their torch chains.
+
+The whole row on the GB10 (the GPU's memory is the machine's): a row longer than ``COPY_ROW_BLOCK`` tokens forms and
+reduces the scores of ``COPY_ROW_BLOCK`` query positions at a time against all source positions -- the products, the
+mask and the reductions of a (B, COPY_ROW_BLOCK, T) block instead of the (B, T, T) matrix, its mask, its masked copy
+and its logits (17 GiB for one row of 32,768 tokens).  Every block holds ``COPY_ROW_BLOCK`` positions: the last one
+starts at ``T - COPY_ROW_BLOCK`` and repeats positions of the block before it, because the product of a few query
+rows (16 and fewer, measured there) is another path of the BLAS library with another rounding.  Every position's
+statistics are then the bits of the one matrix's (measured there for the shapes in use and for ragged ones,
+``tests/modules/test_copy_detector.py``).
 """
 from __future__ import annotations
 
@@ -33,6 +42,7 @@ import torch
 import torch.nn.functional as F
 
 from neuronspark.ops import namespace
+from neuronspark.ops.triton import is_gb10
 from neuronspark.utils.cache import CopyState
 
 __all__ = [
@@ -44,11 +54,13 @@ __all__ = [
     "COPY_LOGIT_SCALE",
     "COPY_LAG",
     "COPY_ORDER1_SLICE",
+    "COPY_ROW_BLOCK",
 ]
 
 COPY_LOGIT_SCALE = 32.0          # logit scale of the source scores and of the sink 32 tau
 COPY_LAG = 2                     # sources s <= t - 2
 COPY_ORDER1_SLICE = (0, 96)      # the order-1 channels of the default configuration's lexical vector
+COPY_ROW_BLOCK = 1024            # the query positions of one block of the whole-row statistics on the GB10
 
 
 class CopyStats(NamedTuple):
@@ -88,9 +100,29 @@ def copy_stats_whole_row(lex: torch.Tensor, order1: Tuple[int, int] = COPY_ORDER
     with torch.autocast(z.device.type, enabled=False):
         u = F.normalize(z.float(), dim=-1)
         T = int(u.shape[0])
+        if T > COPY_ROW_BLOCK and z.is_cuda and is_gb10(z.device):
+            return _stats_by_blocks(u, COPY_ROW_BLOCK)
         scores = torch.einsum("tbd,sbd->bts", u, u)
         valid = torch.ones(T, T, device=z.device, dtype=torch.bool).tril(-COPY_LAG).unsqueeze(0)
         return _stats(scores, valid, T)
+
+
+def _stats_by_blocks(u: torch.Tensor, block: int) -> CopyStats:
+    """The whole-row statistics of the unit operands ``u`` (T, B, d) fp32 with T > ``block``, ``block`` query
+    positions at a time against the T source positions: each block's product, mask and reductions are those of its
+    rows of the (B, T, T) matrix.  The last block starts at ``T - block`` (every product has ``block`` query rows)."""
+    T, B = int(u.shape[0]), int(u.shape[1])
+    maximum = torch.empty((T, B), device=u.device, dtype=torch.float32)
+    lse = torch.empty((T, B), device=u.device, dtype=torch.float32)
+    position = torch.arange(T, device=u.device)
+    for t0 in range(0, T, block):
+        t0 = min(t0, T - block)
+        t1 = t0 + block
+        scores = torch.einsum("tbd,sbd->bts", u[t0:t1], u)                                    # (B, block, T)
+        valid = (position.unsqueeze(0) <= position[t0:t1].unsqueeze(1) - COPY_LAG).unsqueeze(0)   # s <= t - COPY_LAG
+        stats = _stats(scores, valid, T)
+        maximum[t0:t1], lse[t0:t1] = stats.maximum, stats.lse
+    return CopyStats(maximum, lse)
 
 
 @torch.no_grad()

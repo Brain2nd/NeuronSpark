@@ -1,6 +1,6 @@
 [build-system]
 # The package is pure Python (every kernel is Triton / Gluon, compiled at run time): no build-time dependency on torch.
-requires = ["setuptools>=61", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -9,7 +9,8 @@ version = "1.0.0"
 description = "NeuronSpark: a spiking language model of dendritic neuron and hippocampal layers, with Triton and Gluon operators"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { file = "LICENSE" }
+license = "CC-BY-NC-SA-4.0"
+license-files = ["LICENSE", "NOTICE"]
 keywords = ["spiking neural network", "language model", "state space model", "triton", "pytorch"]
 classifiers = [
     "Programming Language :: Python :: 3",
@@ -19,6 +20,11 @@ classifiers = [
 dependencies = [
     "torch==2.9.1",
     "triton==3.5.1",
+    # the assembler of the kernels on the GB300 and the GB10 (Triton 3.5.1 bundles the ptxas of CUDA 12.8, which knows
+    # neither sm_103a nor sm_121a); the package names it as Triton's assembler when it is imported on aarch64, the
+    # architecture of these two GPUs' hosts
+    "nvidia-cuda-nvcc==13.5.37; platform_machine == 'aarch64'",
+    "numpy",
     "safetensors>=0.4",
     "huggingface_hub>=0.23",
     "tokenizers>=0.15",

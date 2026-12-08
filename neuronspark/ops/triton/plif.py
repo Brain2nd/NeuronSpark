@@ -59,7 +59,7 @@ import triton.language as tl
 from triton.language.extra import libdevice
 
 from neuronspark.ops.gluon.plif_k1_bwd import gate_slope_ok, plif_k1_bwd, plif_k1_bwd_ref  # noqa: F401  (registers neuronspark::plif_k1_bwd)
-from neuronspark.ops.triton import require_cuda, require_sm100
+from neuronspark.ops.triton import require_cuda, require_training_gpu
 from neuronspark.ops.triton._ptx import (  # noqa: F401  (resolved by the kernels below through this module's globals)
     _add_rn,
     _div_rn,
@@ -350,7 +350,7 @@ def plif_scan_train(w_eta: torch.Tensor, b_eta: torch.Tensor, zp: torch.Tensor, 
     ``w_eta``, ``b_eta``, ``v_th``: contiguous fp32 (C,); ``zp``: contiguous bf16 (T, B, C) (the eta projection of the
     caller); ``x``: fp32 or bf16 (T, B, C) with channel stride 1, T-major or a (T, B, C) view of B-major storage;
     T >= 2.  ``out_dtype``: dtype of S (float32 / bfloat16), default ``x.dtype``.  When a gradient is needed, the
-    backward runs a Gluon kernel (compute capability 10.x, checked here); ``alpha`` is the surrogate slope
+    backward runs a Gluon kernel (compute capability 10.x or the GB10, checked here); ``alpha`` is the surrogate slope
     (0 < alpha < 64: the plain RN sigmoid form of the kernel).
     """
     _check_scan_train(w_eta, b_eta, zp, x, v_th)
@@ -358,7 +358,7 @@ def plif_scan_train(w_eta: torch.Tensor, b_eta: torch.Tensor, zp: torch.Tensor, 
     grad = torch.is_grad_enabled() and any(t.requires_grad for t in (w_eta, b_eta, zp, x, v_th))
     if grad:
         _need(gate_slope_ok(alpha), f"surrogate slope alpha must satisfy 0 < alpha < 64, got {alpha}")
-        require_sm100(x.device, "plif_scan_train (backward)")
+        require_training_gpu(x.device, "plif_scan_train (backward)")
         return PLIFScanFn.apply(w_eta, b_eta, zp, x, v_th, float(alpha), od)
     S, _pre, _eta = torch.ops.neuronspark.plif_k1x_scan(w_eta, b_eta, zp, x, v_th, False, od)
     return S

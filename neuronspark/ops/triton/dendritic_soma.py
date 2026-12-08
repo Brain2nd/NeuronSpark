@@ -27,6 +27,11 @@ the references below.
 
 Launch constants: soma backward ROWS 128, BM 4, BC 1024, 4 warps, STAGES 4 (no masks on whole tiles), sum BR 32 BC 64
 4 warps; gated norm backward R 1, 8 warps, CH 1024 (two passes; N a multiple of 1024).
+
+On the GB10 the gated norm backward loads its row once (rows of at most ``NORM_BWD_ONCE_NCH`` chunks: every row the
+forward takes): there the second pass's reads of a row of 12,288 columns cost what the first pass's cost (7.18 ms
+against 4.78 for 8,192 rows).  The kernel is the two-pass kernel's arithmetic as it compiles, written out; its dy and
+dz are the two-pass kernel's bit for bit.
 """
 from __future__ import annotations
 
@@ -34,10 +39,10 @@ import torch
 import triton
 import triton.language as tl
 
-from neuronspark.ops.triton import require_cuda
+from neuronspark.ops.triton import is_gb10, require_cuda
 
 __all__ = [
-    "SOMA_BWD_CFG", "SOMA_SUM_CFG", "NORM_BWD_CFG",
+    "SOMA_BWD_CFG", "SOMA_SUM_CFG", "NORM_BWD_CFG", "NORM_BWD_ONCE_NCH",
     "gated_norm_soma_bwd", "soma_bwd", "gated_rmsnorm_bwd",
     "gated_norm_soma_fwd_ref", "gated_norm_soma_bwd_ref", "soma_bwd_ref", "gated_rmsnorm_bwd_ref",
     "dendritic_soma_readout_ref",
@@ -48,6 +53,7 @@ __all__ = [
 SOMA_BWD_CFG = (128, 4, 1024, 4, 4)     # ROWS / program, BM rows / iteration, BC columns, num_warps, STAGES
 SOMA_SUM_CFG = (32, 64, 4)              # BR, BC, num_warps of the partial-sum reduction
 NORM_BWD_CFG = (1, 8, 1024)             # rows / program, num_warps, CH
+NORM_BWD_ONCE_NCH = 16                  # GB10: a row of at most this many chunks (the forward's 16,384 columns) is loaded once
 
 
 # ------------------------------------------------------------------------------------------------ kernels
@@ -155,6 +161,56 @@ def _gated_norm_bwd_kernel(X, W, Z, DY, DX, DZ, Rstd, sx, sz, sdy, sdx, sdz, M, 
         tl.store(pdx + c * CH, g * (z * s), mask=rm)
 
 
+@triton.jit
+def _gated_norm_bwd_once_kernel(X, W, Z, DY, DX, DZ, Rstd, sx, sz, sdy, sdx, sdz, M, N,
+                                R: tl.constexpr, CH: tl.constexpr, NCH: tl.constexpr):
+    """_gated_norm_bwd_kernel with the row loaded once: the loop over the NCH chunks is unrolled and the chunks' x, z
+    and dy stay in the registers, bf16 as loaded, from the row sum to the second pass.  The arithmetic is the
+    two-pass kernel's as it compiles (fma(h, w dy, acc) in the row sum; fma(w, dy, -(c1 h)) and fma(1 - s, z, 1) in
+    the second pass), written out: launch it with enable_fp_fusion=False.  Left to the compiler, the first chunk's
+    product w dy is shared between the passes and the subtraction's contraction falls on c1 h."""
+    pid = tl.program_id(0)
+    rows = (pid * R + tl.arange(0, R)).to(tl.int64)            # int64: M rows x row stride may exceed 2^31
+    rv = rows < M
+    rm = rv[:, None]
+    cols = tl.arange(0, CH)[None, :]
+    px = X + rows[:, None] * sx + cols
+    pz = Z + rows[:, None] * sz + cols
+    pdy = DY + rows[:, None] * sdy + cols
+    r2 = tl.load(Rstd + rows, mask=rv, other=0.)[:, None]
+    acc = tl.zeros((R, CH), dtype=tl.float32)
+    xs = ()
+    zs = ()
+    ds = ()
+    for c in tl.static_range(NCH):
+        xb = tl.load(px + c * CH, mask=rm, other=0.)
+        zb = tl.load(pz + c * CH, mask=rm, other=0.)
+        db = tl.load(pdy + c * CH, mask=rm, other=0.)
+        xs = xs + (xb,)
+        zs = zs + (zb,)
+        ds = ds + (db,)
+        x = xb.to(tl.float32)
+        z = zb.to(tl.float32)
+        d = db.to(tl.float32)
+        w = tl.load(W + c * CH + cols).to(tl.float32)
+        s = tl.sigmoid(z)
+        h = (x * z * s) * r2
+        acc = tl.fma(h, w * d, acc)
+    c1 = (tl.sum(acc, axis=1) / N)[:, None]
+    pdz = DZ + rows[:, None] * sdz + cols
+    pdx = DX + rows[:, None] * sdx + cols
+    for c in tl.static_range(NCH):
+        x = xs[c].to(tl.float32)
+        z = zs[c].to(tl.float32)
+        d = ds[c].to(tl.float32)
+        w = tl.load(W + c * CH + cols).to(tl.float32)
+        s = tl.sigmoid(z)
+        h = (x * z * s) * r2
+        g = tl.fma(w, d, -(c1 * h)) * r2
+        tl.store(pdz + c * CH, g * x * s * tl.fma(1 - s, z, 1.0), mask=rm)
+        tl.store(pdx + c * CH, g * (z * s), mask=rm)
+
+
 # ------------------------------------------------------------------------------------------------ launchers
 def _soma_operands(x, weight, z, theta, gamma, what):
     M, N = x.shape
@@ -201,8 +257,14 @@ def _gated_rmsnorm_bwd(dy, x, weight, rstd, z, dz):
         raise RuntimeError(f"neuronspark.gated_norm_soma_bwd: N = {N} is not NCH x CH with CH = {CH}")
     dx = torch.empty_like(x)
     with torch.cuda.device(x.device.index):
-        _gated_norm_bwd_kernel[(triton.cdiv(M, R),)](x, weight, z, dy, dx, dz, rstd, x.stride(0), z.stride(0), dy.stride(0),
-                                              dx.stride(0), dz.stride(0), M, N, nch, R=R, CH=CH, num_warps=nw)
+        if nch <= NORM_BWD_ONCE_NCH and is_gb10(x.device):
+            _gated_norm_bwd_once_kernel[(triton.cdiv(M, R),)](
+                x, weight, z, dy, dx, dz, rstd, x.stride(0), z.stride(0), dy.stride(0), dx.stride(0), dz.stride(0), M, N,
+                R=R, CH=CH, NCH=nch, num_warps=nw, enable_fp_fusion=False)
+        else:
+            _gated_norm_bwd_kernel[(triton.cdiv(M, R),)](
+                x, weight, z, dy, dx, dz, rstd, x.stride(0), z.stride(0), dy.stride(0), dx.stride(0), dz.stride(0), M, N,
+                nch, R=R, CH=CH, num_warps=nw)
     return dx, dz
 
 

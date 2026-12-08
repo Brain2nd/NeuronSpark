@@ -1,7 +1,8 @@
-"""dendritic-layer chunk states: the dB / dC pieces of the SSD scan's training backward, and the pure-torch references
-of the chunk states + state passing (the forward pair runs the Gluon kernels of
-:mod:`neuronspark.ops.gluon.dendritic_chunk_states`, whose references ``csp_fused_ref`` / ``csp_prefill_ref`` are here;
-the state gradients run :mod:`neuronspark.ops.gluon.dendritic_dstates`).
+"""dendritic-layer chunk states: the dB / dC pieces of the SSD scan's training backward, the chunk states + chunk scan
+and the state gradients of GPUs without tensor memory, and the pure-torch references of the chunk states + state
+passing (on a datacenter Blackwell GPU the forward pair runs the Gluon kernels of
+:mod:`neuronspark.ops.gluon.dendritic_chunk_states`, whose references ``csp_fused_ref`` / ``csp_prefill_ref`` are here,
+and the state gradients run :mod:`neuronspark.ops.gluon.dendritic_dstates`).
 
 Internal pieces (not registry ops); ``db_tma`` and ``dc_tma`` are used by
 :class:`neuronspark.ops.dendritic_combined.DendriticChunkScanSomaFn`.  For chunk c, position m of the chunk and state
@@ -24,12 +25,34 @@ column n (ngroups 1):
   device).  x_h / dout_h row blocks and the dstates_h / prev_states_h boxes are loaded through TMA descriptors (rows
   past the sequence end read as zeros).
 
+* ``chunk_states_scan_prefill(B, C, x, dt, dA_cumsum, cb, D, initial_state, keep_states) -> (y, states, final_state)``:
+  stages 2 and 4 of the dendritic prefill on the GB10 (compute capability 12.1) as one Triton kernel without tcgen05 /
+  tensor memory: the chunk states with their passing (the operands, results and expressions of
+  :func:`neuronspark.ops.gluon.dendritic_chunk_states.chunk_states_prefill`, its module docstring) and the chunk scan
+  (those of :func:`neuronspark.ops.triton.dendritic_scan.chunk_scan_fwd_tma`).  One program per (batch row, head)
+  walks the row's chunks in order: the rows of the chunk from the entering state (blocks of 64 rows: the inter-chunk
+  product, the causal intra-chunk products over K steps of 64 tokens, the D skip, one rounding), then the chunk's
+  product ``sum_k xs[k]^T B[k]`` over K steps of 64 tokens with the fp32 scaled x as its two bf16 parts (hi, then lo,
+  per K step), then ``s_{c+1} = exp(dA_last) s_c + A_c`` in fp32.  The fp32 carry rests in the final-state buffer; a
+  row block reads it there and rounds it to C's dtype (the scan's state operand: the state entering the chunk as the
+  stage tensors hold it).  x is read once per chunk from the memory and the entering states do not pass through it
+  (they are written only for ``keep_states``).
+
+* ``dstates_triton(states, dA_cumsum, dout, C, out_dtype) -> (dstates, ws, n blocks)``: the state gradients of the
+  training backward on the GB10 as one Triton kernel without tcgen05 / tensor memory (the operands, results and
+  expressions of :func:`neuronspark.ops.gluon.dendritic_dstates.dstates_train`, its module docstring; reference
+  ``dstates_train_ref`` there).  One program per (batch row, head) walks the row's chunks in reverse: the block sums
+  of ``s_k d`` (blocks of DST_WS_ROWS rows of P), the chunk's product ``sum_t bf16(dout_t exp(dA_t))^T C_t`` over K
+  steps of 64 tokens, then ``d = exp(dA_end) d + A_k`` in fp32, stored once in the output dtype.  The fp32 gradient
+  rests in a carry buffer between the chunks.
+
 Numerics: one bf16 dot per head and tile with fp32 accumulation, the fp32 row scale applied to the dot result, fp32
 sums over heads in head order.  Checked with the per-operator tolerance rule of :mod:`neuronspark.utils.testing`
 against the references below.
 
-Launch constants: db and dc (BM 64, BN 64, 4 warps), DB_HEADS / DC_HEADS heads per program.  The TMA descriptor kernels
-need a GPU with TMA (sm_90+); the package targets datacenter Blackwell (sm_100 / sm_103).
+Launch constants: db and dc (BM 64, BN 64, 4 warps), DB_HEADS / DC_HEADS heads per program; the prefill chunk states +
+scan (row blocks of 64, K steps of 64 tokens in both parts, 4 warps, 1 stage); the state gradients (K steps of 64
+tokens, 4 warps, 1 stage).  The TMA descriptor kernels need a GPU with TMA (sm_90+).
 """
 from __future__ import annotations
 
@@ -46,8 +69,8 @@ from neuronspark.ops.triton import require_cuda
 WS_TILE_N = 32
 
 __all__ = [
-    "DB_CFG", "DC_CFG",
-    "db_tma", "dc_tma",
+    "DB_CFG", "DC_CFG", "CSS_CFG", "DST_CFG", "DST_WS_ROWS",
+    "db_tma", "dc_tma", "chunk_states_scan_prefill", "dstates_triton",
     "csp_fused_ref", "csp_prefill_ref", "db_tma_ref", "dc_tma_ref",
 ]
 
@@ -56,6 +79,9 @@ DB_CFG = (64, 64, 4, 3)        # BM, BN, num_warps, num_stages
 DC_CFG = (64, 64, 4, 3)        # BM, BN, num_warps, num_stages
 DB_HEADS = 32                  # heads per program of db_tma (one dB partial per group)
 DC_HEADS = 32                  # heads per program of dc_tma (one dC partial per group)
+CSS_CFG = (64, 64, 64, 4, 1)   # chunk_states_scan_prefill: BM, BK (scan), BK (states), num_warps, num_stages
+DST_CFG = (64, 4, 1)           # dstates_triton: BK, num_warps, num_stages
+DST_WS_ROWS = 4                # rows of P per block of its state-passing workspace (512 elements at N 128)
 
 
 # ------------------------------------------------------------------------------------------------ kernels
@@ -127,6 +153,139 @@ def _dc_kernel(OD, SD, C, DA, DC, WS, CS, NS, T, NB, NC, H,
                  tl.sum(e * cv, axis=1), mask=m < CS)
         acc += e
     tl.store(DC + b * s_o_b + (t0 + m)[:, None] * s_o_t + grp * s_o_g + n[None, :], acc, mask=live[:, None])
+
+
+@triton.jit
+def _css_kernel(X, B, C, CB, DT, DA, D, OUT, STP, FNP, INI, FOUT, seqlen, nchunks, keep, sxb, sxl, sbb, sbl, scb,
+                scl, H: tl.constexpr, P: tl.constexpr, N: tl.constexpr, CS: tl.constexpr, BM: tl.constexpr,
+                BK: tl.constexpr, BKS: tl.constexpr, HAS_INIT: tl.constexpr, TO_OUT: tl.constexpr):
+    # program: head h of batch row b, its chunks in order.  Per chunk: the rows of the scan from the entering state
+    # (the expressions of dendritic_scan._fwd_kernel), then the chunk's own state and the passing step (those of the
+    # Gluon chunk-state kernel).  The fp32 carry rests in the final-state buffer; a row block reads it there and
+    # rounds it to C's dtype (the scan's state operand).  TO_OUT: the state after the last chunk is stored in FOUT in
+    # FOUT's dtype instead (one rounding of the fp32 state; FOUT may be INI, which the program read at its start).
+    h = tl.program_id(0)
+    b = tl.program_id(1).to(tl.int64)
+    pp = tl.arange(0, P)
+    nn = tl.arange(0, N)
+    kk = tl.arange(0, BK)
+    ks = tl.arange(0, BKS)
+    fin = FNP + ((b * H + h) * P + pp[:, None]) * N + nn[None, :]
+    if HAS_INIT:
+        tl.store(fin, tl.load(INI + ((b * H + h) * P + pp[:, None]) * N + nn[None, :]).to(tl.float32))
+    else:
+        tl.store(fin, tl.zeros([P, N], tl.float32))
+    tl.debug_barrier()                                                 # every thread's store of the carry is done
+    xrow = X + b * sxb + h * P
+    brow = B + b * sbb
+    crow = C + b * scb
+    orow = OUT + (b * seqlen * H + h) * P
+    d_h = tl.load(D + h).to(tl.float32)
+    for c in range(nchunks):
+        base = ((b * H + h) * nchunks + c) * CS
+        t0 = c * CS
+        n_valid = tl.minimum(CS, seqlen - t0)
+        da_last = tl.load(DA + base + (CS - 1))
+        if keep != 0:
+            tl.store(STP + (((b * nchunks + c) * H + h) * P + pp[:, None]) * N + nn[None, :],
+                     tl.load(fin).to(STP.dtype.element_ty))
+        # ---- the chunk's rows: y[r] = exp(dA_r) C_r s^T + sum_{k <= r} bf16(CB[r, k] exp(min(dA_r - dA_k, 0)) dt_k)
+        #      x_k + D x_r, rounded once
+        cb_base = CB + ((b * nchunks + c) * CS) * CS
+        for r0 in range(0, n_valid, BM):
+            rows = r0 + tl.arange(0, BM)
+            live_r = rows < n_valid
+            tr = (t0 + rows).to(tl.int64)
+            da_r = tl.load(DA + base + rows).to(tl.float32)
+            c_rows = tl.load(crow + tr[:, None] * scl + nn[None, :], mask=live_r[:, None], other=0.0)
+            s_h = tl.load(fin).to(C.dtype.element_ty)
+            acc = tl.dot(c_rows, tl.trans(s_h)) * tl.exp(da_r)[:, None]
+            k_end = tl.minimum(r0 + BM, n_valid)
+            for k0 in range(0, k_end, BK):
+                w = tl.load(cb_base + rows[:, None] * CS + (k0 + kk)[None, :])
+                da_k = tl.load(DA + base + k0 + kk).to(tl.float32)
+                dt_k = tl.load(DT + base + k0 + kk).to(tl.float32)
+                w = w * tl.exp(tl.minimum(da_r[:, None] - da_k[None, :], 0.0))
+                w = w * dt_k[None, :]
+                w = tl.where(rows[:, None] >= (k0 + kk)[None, :], w, 0.0).to(X.dtype.element_ty)
+                tk = t0 + k0 + kk
+                x_k = tl.load(xrow + tk.to(tl.int64)[:, None] * sxl + pp[None, :], mask=(tk < seqlen)[:, None],
+                              other=0.0)
+                acc += tl.dot(w, x_k)
+            x_r = tl.load(xrow + tr[:, None] * sxl + pp[None, :], mask=live_r[:, None], other=0.0).to(tl.float32)
+            acc += x_r * d_h
+            tl.store(orow + tr[:, None] * (H * P) + pp[None, :], acc, mask=live_r[:, None])
+        # ---- the chunk's own state and the passing step
+        acc2 = tl.zeros([P, N], tl.float32)
+        for k0 in range(0, CS, BKS):
+            tk = t0 + k0 + ks                                          # the K step's tokens
+            live = tk < seqlen                                         # a partial last chunk: rows past it weigh 0
+            w = tl.exp(tl.minimum(da_last - tl.load(DA + base + k0 + ks), 0.0)) * tl.load(DT + base + k0 + ks)
+            xt = tl.load(xrow + tk.to(tl.int64)[:, None] * sxl + pp[None, :], mask=live[:, None], other=0.0)
+            xs = tl.where(live[:, None], xt.to(tl.float32) * w[:, None], 0.0)
+            hi = xs.to(tl.bfloat16)
+            lo = (xs - hi.to(tl.float32)).to(tl.bfloat16)
+            bt = tl.load(brow + tk.to(tl.int64)[:, None] * sbl + nn[None, :], mask=live[:, None], other=0.0)
+            acc2 = tl.dot(tl.trans(hi), bt, acc2)
+            acc2 = tl.dot(tl.trans(lo), bt, acc2)
+        s = tl.exp(da_last) * tl.load(fin) + acc2                      # the state-passing step
+        tl.debug_barrier()                                             # every thread has read the carry
+        if TO_OUT:
+            if c == nchunks - 1:
+                tl.store(FOUT + ((b * H + h) * P + pp[:, None]) * N + nn[None, :], s.to(FOUT.dtype.element_ty))
+            else:
+                tl.store(fin, s)
+        else:
+            tl.store(fin, s)
+        tl.debug_barrier()                                             # every thread's store of the carry is done
+
+
+@triton.jit
+def _dst_kernel(DO, C, ST, DA, DST, WS, CAR, seqlen, nchunks, sdb, sdl, scb, scl,
+                H: tl.constexpr, P: tl.constexpr, N: tl.constexpr, CS: tl.constexpr, BK: tl.constexpr,
+                WSR: tl.constexpr):
+    # program: head h of batch row b, its chunks in reverse (the expressions of the Gluon state-gradient kernel).
+    # The fp32 gradient d rests in the carry buffer CAR between the chunks.
+    NBLK: tl.constexpr = P // WSR
+    BW: tl.constexpr = WSR * N
+    h = tl.program_id(0)
+    b = tl.program_id(1).to(tl.int64)
+    pp = tl.arange(0, P)
+    nn = tl.arange(0, N)
+    kk = tl.arange(0, BK)
+    blk = tl.arange(0, NBLK)
+    tile = pp[:, None] * N + nn[None, :]                               # an item's (P, N) elements
+    blocks = blk[:, None] * BW + tl.arange(0, BW)[None, :]             # the same elements as NBLK blocks of WSR rows
+    car = CAR + (b * H + h) * (P * N)
+    tl.store(car + tile, tl.zeros([P, N], tl.float32))
+    tl.store(DST + ((b * nchunks + nchunks - 1) * H + h) * (P * N) + tile, tl.zeros([P, N], DST.dtype.element_ty))
+    tl.store(WS + ((b * H + h) * nchunks) * NBLK + blk, tl.zeros([NBLK], tl.float32))
+    tl.debug_barrier()                                                 # every thread's store of the carry is done
+    dorow = DO + b * sdb + h * P
+    crow = C + b * scb
+    for i in range(nchunks - 1):
+        k = nchunks - 1 - i
+        base = ((b * H + h) * nchunks + k) * CS
+        t0 = k * CS
+        scale = tl.exp(tl.load(DA + base + (CS - 1)))
+        # ws[k, j] = exp(dA_end) sum over block j of s_k d (the gradient before this chunk's update)
+        s_k = tl.load(ST + ((b * nchunks + k) * H + h) * (P * N) + blocks).to(tl.float32)
+        tl.store(WS + ((b * H + h) * nchunks + k) * NBLK + blk, tl.sum(s_k * tl.load(car + blocks), axis=1) * scale)
+        # A_k = sum_t bf16(dout_t exp(dA_t))^T C_t
+        acc = tl.zeros([P, N], tl.float32)
+        for k0 in range(0, CS, BK):
+            tk = t0 + k0 + kk                                          # the K step's tokens
+            live = tk < seqlen                                         # a partial last chunk: rows past it weigh 0
+            w = tl.exp(tl.load(DA + base + k0 + kk))
+            dv = tl.load(dorow + tk.to(tl.int64)[:, None] * sdl + pp[None, :], mask=live[:, None], other=0.0)
+            ds = tl.where(live[:, None], dv.to(tl.float32) * w[:, None], 0.0).to(tl.bfloat16)
+            ct = tl.load(crow + tk.to(tl.int64)[:, None] * scl + nn[None, :], mask=live[:, None], other=0.0)
+            acc = tl.dot(tl.trans(ds), ct, acc)
+        d = scale * tl.load(car + tile) + acc                          # the state-passing backward step
+        tl.debug_barrier()                                             # every thread has read the carry
+        tl.store(car + tile, d)
+        tl.store(DST + ((b * nchunks + k - 1) * H + h) * (P * N) + tile, d.to(DST.dtype.element_ty))
+        tl.debug_barrier()                                             # every thread's store of the carry is done
 
 
 # ------------------------------------------------------------------------------------------------ launchers
@@ -222,6 +381,105 @@ def dc_tma(prev_states, dA_cumsum, dout, C, ngroups):
             ws.stride(0), ws.stride(1), ws.stride(2), ws.stride(3), ws.stride(4),
             P=headdim, HG=DC_HEADS, BM=BM, BN=BN, num_warps=nw, num_stages=st)
     return dC, ws, nvn
+
+
+def chunk_states_scan_prefill(B, C, x, dt, dA_cumsum, cb, D, initial_state, keep_states=False, in_place=False):
+    """(y (b, l, h, P) in x's dtype, states (b, nc, h, P, N) in C's dtype or ``None``, final_state (b, h, P, N) fp32):
+    the chunk states with their passing and the chunk scan of a prefill call in one kernel (module docstring), from
+    the carried ``initial_state`` (b, h, P, N) fp32 or bf16, contiguous, or from zero (``None``).  B / C (b, l, 1, N)
+    and x (b, l, h, P) bf16 with unit last strides and a contiguous (h, P) part of x (any row and batch strides);
+    dt / dA_cumsum (b, h, c, l) contiguous fp32; cb (b, nc, 1, l, l) contiguous fp32; D (h,) contiguous fp32; a
+    partial last chunk is supported.  ``keep_states`` also writes the state entering each chunk (the stage tensor of
+    the operator tests): the same kernel and the same values of y and of the final state.  ``in_place``: the kernel
+    stores the final state in ``initial_state`` in its dtype (an fp32 state is the kernel's carry buffer; a bf16 state
+    takes the fp32 final state rounded once, the values of ``initial_state.copy_(final_state)``), and
+    ``initial_state`` is the third result."""
+    require_cuda(x, "chunk_states_scan_prefill")
+    batch, seqlen, nheads, headdim = x.shape
+    _, _, nchunks, chunk = dt.shape
+    _, _, ngroups, dstate = B.shape
+    BM, BK, BKS, nw, st = CSS_CFG
+    if (ngroups != 1 or headdim != 64 or dstate != 128 or chunk % BKS or chunk % BM or BM % BK
+            or not (nchunks - 1) * chunk < seqlen <= nchunks * chunk
+            or B.shape != (batch, seqlen, 1, dstate) or C.shape != B.shape
+            or dt.shape != (batch, nheads, nchunks, chunk) or dA_cumsum.shape != dt.shape
+            or cb.shape != (batch, nchunks, 1, chunk, chunk) or tuple(D.shape) != (nheads,)):
+        raise RuntimeError(f"neuronspark.chunk_states_scan_prefill: shapes x {tuple(x.shape)} B {tuple(B.shape)} C "
+                           f"{tuple(C.shape)} dt {tuple(dt.shape)} cb {tuple(cb.shape)} D {tuple(D.shape)} (ngroups "
+                           f"1, P 64, N 128, chunks of a multiple of {max(BM, BKS)} tokens covering the sequence)")
+    if x.dtype != torch.bfloat16 or B.dtype != torch.bfloat16 or C.dtype != torch.bfloat16:
+        raise RuntimeError("neuronspark.chunk_states_scan_prefill: bf16 x, B and C expected")
+    if x.stride(3) != 1 or x.stride(2) != headdim or B.stride(3) != 1 or C.stride(3) != 1:
+        raise RuntimeError(f"neuronspark.chunk_states_scan_prefill: x strides {tuple(x.stride())} B strides "
+                           f"{tuple(B.stride())} C strides {tuple(C.stride())}")
+    for name, t in (("dt", dt), ("dA_cumsum", dA_cumsum), ("cb", cb), ("D", D)):
+        if not t.is_contiguous() or t.dtype != torch.float32:
+            raise RuntimeError(f"neuronspark.chunk_states_scan_prefill: contiguous fp32 {name} expected, got "
+                               f"{t.dtype} strides {tuple(t.stride())}")
+    has_init = initial_state is not None
+    if has_init and (tuple(initial_state.shape) != (batch, nheads, headdim, dstate)
+                     or initial_state.dtype not in (torch.float32, torch.bfloat16)
+                     or not initial_state.is_contiguous()):
+        raise RuntimeError(f"neuronspark.chunk_states_scan_prefill: initial_state {initial_state.dtype} "
+                           f"{tuple(initial_state.shape)} strides {tuple(initial_state.stride())} (contiguous fp32 or "
+                           "bf16 (b, h, P, N) expected)")
+    if in_place and not has_init:
+        raise RuntimeError("neuronspark.chunk_states_scan_prefill: in_place needs the carried initial_state")
+    out = torch.empty((batch, seqlen, nheads, headdim), device=x.device, dtype=x.dtype)
+    to_out = bool(in_place) and initial_state.dtype != torch.float32
+    if in_place and not to_out:
+        fin = initial_state                                            # an fp32 state is the carry buffer itself
+    else:
+        fin = torch.empty((batch, nheads, headdim, dstate), device=x.device, dtype=torch.float32)
+    states = (torch.empty((batch, nchunks, nheads, headdim, dstate), device=x.device, dtype=C.dtype)
+              if keep_states else None)
+    with torch.cuda.device(x.device.index):
+        _css_kernel[(nheads, batch)](
+            x, B, C, cb, dt, dA_cumsum, D, out, states if keep_states else C, fin,   # (C: not written)
+            initial_state if has_init else fin, initial_state if to_out else fin, seqlen, nchunks,
+            int(bool(keep_states)), x.stride(0), x.stride(1), B.stride(0), B.stride(1), C.stride(0), C.stride(1),
+            H=nheads, P=headdim, N=dstate, CS=chunk, BM=BM, BK=BK, BKS=BKS, HAS_INIT=has_init, TO_OUT=to_out,
+            num_warps=nw, num_stages=st)
+    return out, states, (initial_state if in_place else fin)
+
+
+def dstates_triton(states, dA_cumsum, dout, C, out_dtype):
+    """(dstates (b, nc, h, P N) in out_dtype, ws (b, h, nc, P / DST_WS_ROWS) fp32, n_valid = P / DST_WS_ROWS): the
+    state gradients of the training backward on a GPU without tensor memory (module docstring), from the forward's
+    passed states ``states`` (b, nc, h, P, N) bf16 contiguous, dA_cumsum (b, h, nc, chunk) fp32 contiguous, dout
+    (b, l, h, P) bf16 with a contiguous (h, P) part and C (b, l, 1, N) bf16 with unit last stride (any row and batch
+    strides).  The operands and results of :func:`neuronspark.ops.gluon.dendritic_dstates.dstates_train`."""
+    require_cuda(dout, "dstates_triton")
+    batch, nchunks, nheads, headdim, dstate = states.shape
+    _, seqlen, _, _ = dout.shape
+    chunk = int(dA_cumsum.shape[-1])
+    BK, nw, st = DST_CFG
+    if (headdim != 64 or dstate != 128 or chunk % BK or nchunks < 2 or not (nchunks - 1) * chunk < seqlen <= nchunks * chunk
+            or dout.shape != (batch, seqlen, nheads, headdim) or C.shape != (batch, seqlen, 1, dstate)
+            or dA_cumsum.shape != (batch, nheads, nchunks, chunk)):
+        raise RuntimeError(f"neuronspark.dstates_triton: shapes states {tuple(states.shape)} dout {tuple(dout.shape)} C "
+                           f"{tuple(C.shape)} dA_cumsum {tuple(dA_cumsum.shape)} (P 64, N 128, >= 2 chunks of a multiple "
+                           f"of {BK} tokens covering the sequence)")
+    if states.dtype != torch.bfloat16 or not states.is_contiguous():
+        raise RuntimeError("neuronspark.dstates_triton: contiguous bf16 passed states expected")
+    if dout.dtype != torch.bfloat16 or C.dtype != torch.bfloat16 or out_dtype not in (torch.bfloat16, torch.float32):
+        raise RuntimeError("neuronspark.dstates_triton: bf16 dout / C and an fp32 / bf16 out_dtype expected")
+    if dout.stride(3) != 1 or dout.stride(2) != headdim or C.stride(3) != 1:
+        raise RuntimeError(f"neuronspark.dstates_triton: dout strides {tuple(dout.stride())} / C strides "
+                           f"{tuple(C.stride())}")
+    if dA_cumsum.dtype != torch.float32 or not dA_cumsum.is_contiguous():
+        raise RuntimeError("neuronspark.dstates_triton: contiguous fp32 dA_cumsum expected")
+    dev = dout.device
+    nblk = headdim // DST_WS_ROWS
+    dstates = torch.empty((batch, nchunks, nheads, headdim * dstate), device=dev, dtype=out_dtype)
+    ws = torch.empty((batch, nheads, nchunks, nblk), device=dev, dtype=torch.float32)
+    carry = torch.empty((batch, nheads, headdim, dstate), device=dev, dtype=torch.float32)
+    with torch.cuda.device(dev.index):
+        _dst_kernel[(nheads, batch)](
+            dout, C, states, dA_cumsum, dstates, ws, carry, seqlen, nchunks,
+            dout.stride(0), dout.stride(1), C.stride(0), C.stride(1),
+            H=nheads, P=headdim, N=dstate, CS=chunk, BK=BK, WSR=DST_WS_ROWS, num_warps=nw, num_stages=st)
+    return dstates, ws, nblk
 
 
 # ------------------------------------------------------------------------------------------------ references

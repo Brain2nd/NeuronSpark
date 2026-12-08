@@ -85,6 +85,7 @@ from neuronspark import ops as _ops
 from neuronspark.modules import mechanism_init_seed
 from neuronspark.modules.linear import Linear
 from neuronspark.ops.linear import linear_operands
+from neuronspark.ops.triton import is_gb10
 from neuronspark.utils.cache import DendriticState, WeightConstants, resolve_dendritic_state_dtype
 
 __all__ = [
@@ -404,12 +405,18 @@ class DendriticNeurons(nn.Module):
         x = xbc[..., :di].view(B, T, H, P)
         Bm = xbc[..., di:di + N].view(B, T, 1, N)
         Cm = xbc[..., di + N:].view(B, T, 1, N)
-        # the scan starts from the state in fp32; the final state is stored back in the cache's dtype (one rounding
-        # per call for a bf16 state)
         A, theta = self._step_constants.get((self.A_log, self.rho), lambda: (self.A(), self.theta()))
-        y, final_state = o.dendritic_chunk_scan_prefill(x, dt, A, Bm, Cm, self.D, self.dt_bias, state.ssm,
-                                                        chunk_size=self.chunk_size)
-        state.ssm.copy_(final_state)
+        if x.is_cuda and is_gb10(x.device):
+            # the GB10: the operator's kernel stores the final state in the cache's dtype (one rounding per call for
+            # a bf16 state)
+            y, _ = o.dendritic_chunk_scan_prefill(x, dt, A, Bm, Cm, self.D, self.dt_bias, state.ssm,
+                                                  chunk_size=self.chunk_size, in_place=True)
+        else:
+            # the scan starts from the state in fp32; the final state is stored back in the cache's dtype (one
+            # rounding per call for a bf16 state)
+            y, final_state = o.dendritic_chunk_scan_prefill(x, dt, A, Bm, Cm, self.D, self.dt_bias, state.ssm,
+                                                            chunk_size=self.chunk_size)
+            state.ssm.copy_(final_state)
         xo = o.dendritic_gated_norm_soma(y.reshape(B * T, di), z.reshape(B * T, di), theta, self.gamma, self.norm_eps)
         upd = o.linear(xo, self.W_out).view(B, T, Dm).transpose(0, 1)                   # (T, B, D) bf16
         return o.dendritic_res_add(h, upd)                        # h + upd: the bf16 operand converted exactly, fp32

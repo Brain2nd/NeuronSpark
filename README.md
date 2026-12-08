@@ -49,34 +49,50 @@ and benchmarks.
 pip install git+https://github.com/Brain2nd/NeuronSpark --extra-index-url https://download.pytorch.org/whl/cu130
 ```
 
-From a clone of this repository, `pip install . --extra-index-url https://download.pytorch.org/whl/cu130` installs the
-same (`-e .` for an editable install).  The extra index holds PyTorch 2.9.1 built for CUDA 13.0.  The package is pure
-Python: nothing is compiled at installation, and every kernel is compiled by Triton the first time it is used.
+The same command on every supported GPU: the package holds the operators of all of them, and an operator launches the
+kernels of the GPU it is called on.  From a clone of this repository,
+`pip install . --extra-index-url https://download.pytorch.org/whl/cu130` installs the same (`-e .` for an editable
+install).  The extra index holds PyTorch 2.9.1 built for CUDA 13.0.  The package is pure Python: nothing is compiled at
+installation, and every kernel is compiled by Triton the first time it is used.
 
 Requirements:
 
-- Linux and an NVIDIA B200 or an NVIDIA GB300 (see [Supported GPUs](#supported-gpus))
+- Linux and an NVIDIA B200, an NVIDIA GB300 or an NVIDIA GB10 (DGX Spark) (see [Supported GPUs](#supported-gpus))
 - Python ≥ 3.10
 - PyTorch 2.9.1 (CUDA 13.0) and Triton 3.5.1, both installed by the command above
 
-If the `ptxas` bundled with Triton does not know your GPU architecture (for example `sm_103a`), set `TRITON_PTXAS_PATH`
-to the one in your CUDA toolkit.
+The assembler.  Triton 3.5.1 bundles the `ptxas` of CUDA 12.8, which knows the B200 (`sm_100a`) and neither the GB300
+(`sm_103a`) nor the GB10 (`sm_121a`).  On aarch64, the architecture of these two GPUs' hosts, the command above also
+installs the `ptxas` of CUDA 13.5 (the `nvidia-cuda-nvcc` wheel), and the package names it as Triton's assembler when
+it is imported: nothing has to be set.  A `TRITON_PTXAS_PATH` that is set is used instead (on the GB10 it must name
+the `ptxas` of CUDA 13.1 or later).
 
 ### Supported GPUs
 
-Two GPU models are supported: the **NVIDIA B200** and the **NVIDIA GB300**.  The operators are tuned and validated per
-model, so each model has its own operator set:
+Three GPU models are supported: the **NVIDIA B200**, the **NVIDIA GB300** and the **NVIDIA GB10** (DGX Spark).  One
+installation serves all three: every operator selects its kernels by the compute capability of the device it is called
+on.
 
-| GPU | operator set | validated |
-|---|---|---|
-| NVIDIA B200 | `main`: 81 operators (`hf_kernels/b200`) | on a B200, with one GPU and with two (tensor-parallel inference) |
-| NVIDIA GB300 | tag `gb300-operators-20261116`: 51 operators (`hf_kernels/gb300`) | on a GB300 |
+| GPU | compute capability | kernels | run on that GPU |
+|---|---|---|---|
+| NVIDIA B200 | 10.0 | Triton and Gluon kernels (TMA, tcgen05, tensor memory) | every operator against its reference, the modules and the models, with one GPU and with two (tensor-parallel inference) |
+| NVIDIA GB300 | 10.3 | the same kernels as the B200 | the training operators, by the 2B pre-training run (since 2026-12-06); a training update, prefill, decode and generation of the 1.3B model (2026-12-08: the GB300's tables under [Speed](#speed)) |
+| NVIDIA GB10 (DGX Spark) | 12.1 | the same Triton kernels; where an operator's kernel on the B200 needs tcgen05 or tensor memory, a Triton kernel of the same expressions; its own kernels for the products of `linear` | every operator against its reference, the modules and the models, with one GPU, from an installation by the command above |
 
-The command above installs `main`, the B200's set.  On a GB300, install the tag (append `@gb300-operators-20261116` to
-the repository URL): the same model and the same checkpoint format, with the GB300's operators.  The tag predates
-loading by repository name; its `from_pretrained` takes a local checkpoint directory.  `main` has not been run on a
-GB300, and no other GPU model is supported.  The speed tables under [Results](#results) are given for both: on B200s
-with `main`'s operators and on a GB300 with the tag's.
+The kernels of the GB10 were added beside those of the B200 and the GB300, and what these two execute did not change.
+The functions on their path are the same statement for statement, but for arguments that default to the former
+behaviour, device checks that pass there and the choice of a kernel by the GPU (one function call in a process whose
+GPUs are all B200s or GB300s); and every kernel launched by the launch calibration, a training step, prefill and decode
+is the same binary with the same arguments as before the addition (compiled for compute capability 10.0 and 10.3 on a
+GB10 and compared launch by launch; one kernel takes one more constant and compiles to the same binary).  The runs the
+table names for the B200 and the GB300 are of the commit before the addition, with the `ptxas` of CUDA 13.2 named in
+`TRITON_PTXAS_PATH`; tensor-parallel inference on two GPUs has been run on B200s only.  With Triton's own `ptxas`
+(what a B200 on an x86-64 host uses when `TRITON_PTXAS_PATH` is not set), the same kernels assemble for compute
+capability 10.0 and hold, kernel by kernel, as many floating-point multiply and fused multiply-add instructions as with
+the `ptxas` of CUDA 13.5 (compiled on a GB10, not run on a B200).
+
+The tag `gb300-operators-20261116` keeps the operator set that was tuned and tested on a GB300 before (51 operators,
+`hf_kernels/gb300`; its `from_pretrained` takes a local checkpoint directory).  No other GPU model is supported.
 
 ## Usage
 
@@ -284,9 +300,9 @@ held-out loss of every source at every 2B checkpoint.
 
 ### Speed
 
-NeuronSpark against a Llama-style Transformer of the same size on the same GPU, for each supported GPU model: on B200s
-with the operators of `main`, and on a GB300 with the operators of the tag `gb300-operators-20261116`.  In every table
-a ratio NeuronSpark ÷ Transformer above 1 means that NeuronSpark is the faster of the two.
+NeuronSpark against a Llama-style Transformer of the same size on the same GPU, with the operators of `main`: on B200s
+and on a GB300.  In every table a ratio NeuronSpark ÷ Transformer above 1 means that NeuronSpark is the faster of the
+two.
 
 #### NVIDIA B200, with the operators of `main`
 
@@ -418,31 +434,37 @@ and of half the batch on each GPU; Transformer: half the batch on each GPU):
 | NeuronSpark 2B | 9.066 | 25.223 | 1.613 | 1.939 | 2.505 |
 | NeuronSpark ÷ Transformer | 0.65× | 0.72× | 1.46× | 1.33× | 1.13× |
 
-#### NVIDIA GB300, with the operators of the tag `gb300-operators-20261116`
+#### NVIDIA GB300, with the operators of `main`
 
-1.3B-parameter models on one NVIDIA GB300.  NeuronSpark is measured with the operators of the tag in our training
-stack and serving engine (the serving engine is not part of this repository).
+1.3B-parameter models on one NVIDIA GB300.  NeuronSpark: the default configuration of this repository, measured on
+2026-12-08 with the commit before the kernels of the GB10 were added beside these.  Transformer: the 1.3B Transformer
+of the BabyLM comparison above (a Hugging Face Llama checkpoint), measured on the same GPU in October 2026; its rows
+were not measured again.
 
-**Inference.**  Online serving: requests with 1,024-token random prompts and 256 generated tokens, at concurrency 1, 8
-and 32; output tokens per second.  Compared with: the 1.3B Transformer of the BabyLM comparison above (a Hugging Face
-Llama checkpoint) served by vLLM 0.30.0 on the same GPU with the same workload.
+**Inference.**  1,024-token random prompts and 256 generated tokens, 1, 8 and 32 prompts at a time; output tokens per
+second.  NeuronSpark: one call of the generation path of this repository per batch
+(`benchmarks/benchmark_generation.py`: the prefill call and the decode step captured as CUDA graphs; a decode step takes
+1.304 / 1.773 / 2.437 ms at 1 / 8 / 32 prompts).  Transformer: served online by vLLM 0.30.0 with requests of the same
+lengths at that concurrency.
 
-| output tok/s | concurrency 1 | concurrency 8 | concurrency 32 |
+| output tok/s | 1 prompt | 8 prompts | 32 prompts |
 |---|---|---|---|
 | Transformer 1.3B, served by vLLM | 517 | 3,864 | 10,401 |
-| NeuronSpark 1.3B | 673.5 | 4,069.5 | 9,515.7 |
-| NeuronSpark ÷ Transformer | 1.30× | 1.05× | 0.91× |
+| NeuronSpark 1.3B | 706.2 | 4,035.6 | 10,866.3 |
+| NeuronSpark ÷ Transformer | 1.37× | 1.04× | 1.04× |
 
-**Training.**  One step of 8 × 1,024 tokens (forward, backward, AdamW update), with and without activation
-recomputation; tokens per second and time per step.  Compared with: the 1.3B Transformer with its fastest measured
+**Training.**  One update of 8 × 1,024 tokens (forward, backward, gradient clipping, AdamW), with and without
+activation recomputation; tokens per second and time per update.  NeuronSpark: the training step of
+[NeuronSpark-Trainer](https://github.com/Brain2nd/NeuronSpark-Trainer), captured as a CUDA graph; with activation
+recomputation it recomputes its dendritic neuron layers in the backward pass.  Transformer: its fastest measured
 stack: Hugging Face Llama, full-graph `torch.compile`, bf16 compute with fp32 master weights, Transformer Engine
 FusedAdam.
 
-| tok/s (ms / step) | with activation recomputation | without |
+| tok/s (ms / update) | with activation recomputation | without |
 |---|---|---|
 | Transformer 1.3B (`torch.compile` + TE FusedAdam) | 79,387 (103.1 ms) | 94,546 (86.6 ms) |
-| NeuronSpark 1.3B | 67,882 (120.6 ms) | 77,164 (106.1 ms) |
-| NeuronSpark ÷ Transformer | 0.86× | 0.82× |
+| NeuronSpark 1.3B | 71,977 (113.8 ms) | 81,820 (100.1 ms) |
+| NeuronSpark ÷ Transformer | 0.91× | 0.87× |
 
 The speed tables are updated with every operator improvement.
 
@@ -455,13 +477,13 @@ custom ops.  `neuronspark/ops/registry.py` lists every operator with its signatu
 
 | family | file | used in |
 |---|---|---|
-| linear with fp32 weight gradient (few-feature decode products in one kernel) | `ops/linear.py`, `ops/triton/linear_small_n.py` | train, prefill, decode |
+| linear with fp32 weight gradient (few-feature decode products in one kernel; on the GB10 its bf16 products) | `ops/linear.py`, `ops/triton/{linear_small_n,wgrad,linear_gemm}.py` | train, prefill, decode |
 | dendritic integration (chunked scan) + somatic release | `ops/dendritic_combined.py`, `ops/triton/dendritic_{chunk,states,scan,glue,soma}.py`, `ops/gluon/dendritic_{chunk_states,dstates,dda,chunk_scan_fwd,chunk_scan_dx}.py` | train |
 | dendritic integration, prefill | `ops/dendritic_prefill.py`, `ops/triton/dendritic_chunk.py`, `ops/gluon/dendritic_chunk_states.py` | prefill |
 | synaptic filter (conv), norms, residual | `ops/triton/dendritic_{conv,prenorm,gated_norm,residual}.py` | train, prefill |
 | dendritic neuron step | `ops/triton/dendritic_step.py` | decode |
 | PLIF neurons | `ops/triton/plif.py`, `ops/gluon/plif_k1_bwd.py` | train, prefill |
-| hippocampal recall (pool attention) | `ops/pool_read.py`, `ops/gluon/pool_read_{fwd,bwd,tile}.py`, `ops/triton/hippo_{heads,rope,norms,residual}.py` | train |
+| hippocampal recall (pool attention) | `ops/pool_read.py`, `ops/gluon/pool_read_{fwd,bwd,tile}.py`, `ops/triton/pool_read.py`, `ops/triton/hippo_{heads,rope,norms,residual}.py` | train |
 | hippocampal slot rings, extra queries | `ops/triton/pool_ring.py`, `ops/triton/xq_query.py` | prefill, decode |
 | short conv | `ops/triton/short_conv.py` | train, prefill, decode |
 | cumulative sums | `ops/triton/cumsum.py` | train, prefill |
@@ -470,6 +492,10 @@ custom ops.  `neuronspark/ops/registry.py` lists every operator with its signatu
 | copy-switch loss | `ops/triton/copy_switch.py` | train |
 | readout balance | `ops/triton/balance_add.py` | scoring, prefill, decode |
 | readout balance + cross entropy | `ops/triton/lm_tail.py` | train |
+
+The dendritic and recall kernels under `ops/gluon/` use tcgen05 and tensor memory (B200, GB300).  On the GB10 their
+operators launch Triton kernels of the same expressions and rounding points: `ops/triton/dendritic_{states,scan}.py`
+(the chunk states, the chunk scan and their backward) and `ops/triton/pool_read.py` (the recall and its backward).
 
 ## Hugging Face kernels
 
@@ -485,9 +511,9 @@ out = kernel.run(q, k, gv, cum, beta, qtok, ktok, orders, scale)               #
 ref = kernel._entrypoint.ref(q, k, gv, cum, beta, qtok, ktok, orders, scale)   # its pure-PyTorch reference
 ```
 
-`hf_kernels/b200`: the 81 operators of `main`; `hf_kernels/gb300`: the 51 operators of tag
-`gb300-operators-20261116`.  `hf_kernels/README.md` describes the packages; the `TABLE.md` of each set lists how
-every package was checked on a B200.
+`hf_kernels/b200`: the 81 operators of `main` with the kernels of the B200 and the GB300; `hf_kernels/gb300`: the 51
+operators of tag `gb300-operators-20261116`.  `hf_kernels/README.md` describes the packages; the `TABLE.md` of each
+set lists how every package was checked on a B200.  The kernels of the GB10 are in the `neuronspark` package only.
 
 ## Correctness
 

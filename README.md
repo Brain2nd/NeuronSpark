@@ -99,48 +99,23 @@ The tag `gb300-operators-20261116` keeps the operator set that was tuned and tes
 ### Pretrained model
 
 ```python
-import torch
 from neuronspark import NeuronSparkLMHeadModel, load_tokenizer
 
 name = "Brain2nd/trunk_20261102T2245Z-backup"           # a repository on the Hugging Face Hub, or a local path
 tokenizer = load_tokenizer(name)
 model = NeuronSparkLMHeadModel.from_pretrained(name)    # fetched once, then read from the local cache
-
-ids = tokenizer.encode("The capital of France is", add_special_tokens=False).ids
-prompt = torch.tensor([ids], device="cuda")
-out = model.generate(prompt, max_length=64)                                          # greedy
-out = model.generate(prompt, max_length=64, top_k=50, top_p=0.9, temperature=0.8)    # sampling
-print(tokenizer.decode(out[0].tolist()))
 ```
 
 `from_pretrained` and `load_tokenizer` take a repository on the Hugging Face Hub (`"owner/name"`) or a local path.
 What they find there is either a checkpoint directory (`config.json`, `model.safetensors`, `tokenizer.json`) or a
 training line of [NeuronSpark-Trainer](https://github.com/Brain2nd/NeuronSpark-Trainer): its run directory, one of its
 checkpoints, or its backup, whose newest checkpoint is loaded.  Only the files of the load are fetched.  The trainer
-ends every document with the tokenizer's end token and adds no start token, hence `add_special_tokens=False`.
+ends every document with the tokenizer's end token and adds no start token: encode text with
+`add_special_tokens=False`.
 
 | checkpoint | parameters | trained on |
 |---|---|---|
 | `Brain2nd/trunk_20261102T2245Z-backup` | 2.04B (8.2 GB of weights) | the open MiniCPM pre-training corpora, 31.40B tokens on 2026-12-06: the public backup of the 2B pre-training line on one GB300, replaced by its newest checkpoint at every validation (every 2B tokens) |
-
-### Generation
-
-`generate` decodes with CUDA graphs.  `max_length` counts the prompt and the new tokens together.  A batch holds 1 to 32
-prompts of equal length.
-
-The inference cache can also be driven step by step:
-
-```python
-with torch.no_grad():
-    cache = model.allocate_inference_cache(batch_size=1, max_seqlen=2048)
-    logits = model(prompt, inference_params=cache, num_last_tokens=1).logits    # prefill
-    token = logits[:, -1].argmax(-1, keepdim=True)
-    logits = model(token, inference_params=cache).logits                       # one decode step
-```
-
-The dendritic-layer state in the cache is stored in bf16 by default.  To store it in fp32, pass
-`dendritic_state_dtype="float32"` to `allocate_inference_cache` or `generate`, or
-`inference_dendritic_state_dtype="float32"` to `from_pretrained`.  fp32 storage uses twice the memory.
 
 ### Operators
 

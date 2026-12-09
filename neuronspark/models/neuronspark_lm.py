@@ -123,12 +123,16 @@ class CausalLMOutput(NamedTuple):
 
 
 class LossOutput(NamedTuple):
-    """Training loss terms (fp32 scalars): ``loss = ce + aux``; ``n_valid`` = the number of targets != -100."""
+    """Training loss terms (fp32 scalars): ``loss = ce + aux``; ``n_valid`` = the number of targets != -100;
+    ``ce_kept`` / ``aux_kept``: with :meth:`NeuronSparkLMHeadModel.loss`'s ``exclude``, the two terms over the targets
+    other than that token, without gradient (None otherwise)."""
 
     loss: torch.Tensor
     ce: torch.Tensor
     aux: torch.Tensor
     n_valid: torch.Tensor
+    ce_kept: Optional[torch.Tensor] = None
+    aux_kept: Optional[torch.Tensor] = None
 
 
 def _check_choice(name: str, value: str, choices: Sequence[str]) -> None:
@@ -438,7 +442,7 @@ class NeuronSparkLMHeadModel(nn.Module, GenerationMixin):
 
     * :meth:`forward` ``(input_ids, inference_params=None, num_last_tokens=0) -> CausalLMOutput(logits)``: the
       balanced logits (B, R, V) bf16 of the last R positions;
-    * :meth:`loss` ``(input_ids, targets) -> LossOutput`` (training, whole row);
+    * :meth:`loss` ``(input_ids, targets, exclude=None) -> LossOutput`` (training, whole row);
     * :meth:`allocate_inference_cache`, :meth:`prepare_inference` / :meth:`release_inference`;
     * :meth:`generate` (from :class:`neuronspark.utils.generation.GenerationMixin`), CUDA-graph decode by default;
     * :meth:`from_pretrained` / :meth:`save_pretrained` (:mod:`neuronspark.utils.hf`).
@@ -525,7 +529,7 @@ class NeuronSparkLMHeadModel(nn.Module, GenerationMixin):
             logits = self._readout(hidden)
         return CausalLMOutput(logits=logits)
 
-    def loss(self, input_ids: torch.Tensor, targets: torch.Tensor) -> LossOutput:
+    def loss(self, input_ids: torch.Tensor, targets: torch.Tensor, exclude: Optional[int] = None) -> LossOutput:
         """Training loss of a whole-row batch.
 
         ``input_ids`` (B, T) and ``targets`` (B, T): the pre-shifted next-token ids (``targets[:, t]`` is the token
@@ -539,7 +543,11 @@ class NeuronSparkLMHeadModel(nn.Module, GenerationMixin):
         * ``aux`` = the copy-switch auxiliary loss on the hippocampal layers' detached operands of this call (weight
           ``hippocampal_copy_novelty_gate_aux``; gradient to each layer's ``copy_novelty_w / _v / _b`` only), computed
           inside the training autocast region;
-        * ``loss = ce + aux``.
+        * ``loss = ce + aux``;
+        * with ``exclude`` (a token id), also ``ce_kept`` and ``aux_kept``, without gradient: the two terms over the
+          targets other than ``exclude`` (``ce`` from the same per-token cross entropy; ``aux`` from the same
+          forward's labels and logits, neuronspark.ops.triton.copy_switch.copy_switch_aux_kept): the loss of a line
+          whose rows gained a token (a start token before every document) over the targets its rows had before.
         """
         ids = _as_token_ids(input_ids)
         tg = _as_token_ids(targets, "targets")
@@ -561,17 +569,27 @@ class NeuronSparkLMHeadModel(nn.Module, GenerationMixin):
             valid = (labels != IGNORE_INDEX).to(per.dtype)
             n_valid = valid.sum()
             ce = (per * valid).sum() / n_valid.clamp(min=1.0)
+            ce_kept = aux_kept = None
+            if exclude is not None:
+                with torch.no_grad():
+                    kept = valid * (labels != int(exclude)).to(per.dtype)
+                    ce_kept = (per.detach() * kept).sum() / kept.sum().clamp(min=1.0)
             mem = self.backbone.hippocampal_layers
             if len(feats) != len(mem):
                 raise RuntimeError(f"NeuronSparkLMHeadModel.loss: {len(feats)} hippocampal layers handed the copy "
                                    f"switch's operands, the model has {len(mem)}")
             if lam > 0.0:
                 weights = [(l.copy_novelty_w, l.copy_novelty_v, l.copy_novelty_b) for l in mem]
-                aux = o.copy_switch_aux(ids, tg.contiguous(), feats, weights, lam)
+                if exclude is None:
+                    aux = o.copy_switch_aux(ids, tg.contiguous(), feats, weights, lam)
+                else:
+                    aux, aux_kept = o.copy_switch_aux_kept(ids, tg.contiguous(), feats, weights, lam, int(exclude))
             else:
                 aux = torch.zeros((), dtype=torch.float32, device=ce.device)
+                if exclude is not None:
+                    aux_kept = torch.zeros((), dtype=torch.float32, device=ce.device)
             loss = ce + aux
-        return LossOutput(loss=loss, ce=ce, aux=aux, n_valid=n_valid)
+        return LossOutput(loss=loss, ce=ce, aux=aux, n_valid=n_valid, ce_kept=ce_kept, aux_kept=aux_kept)
 
     @torch.no_grad()
     def per_token_ce(self, input_ids: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:

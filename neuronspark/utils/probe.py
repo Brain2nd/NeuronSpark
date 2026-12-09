@@ -3,9 +3,10 @@
 A probe is attached for the duration of whole-row forwards under ``torch.no_grad()`` (:func:`probing`); it receives
 from the layers tensors they form anyway and accumulates sums; :meth:`summary` gives the means.  The rows' input
 tokens are given to a probe before each forward (:meth:`DendriticProbe.row` / :meth:`HippocampalProbe.row`): the
-document boundaries of the rows (an EOS token ``eos_id`` followed by the next document's first token) are read off
-them.  A probe changes nothing in the forward, and a layer without one (``probe is None``, the default) does no extra
-work.
+document boundaries of the rows are read off them.  A boundary runs from an EOS token ``eos_id`` through the next
+document's first token: the EOS and that token, or, for rows whose documents are each written after a start token
+(the probe's ``bos_id``), the EOS, the start token and the first token; a boundary the row cuts off is not one.  A
+probe changes nothing in the forward, and a layer without one (``probe is None``, the default) does no extra work.
 
 :class:`DendriticProbe`, per dendritic neuron layer and per head, as means over the rows:
 
@@ -20,11 +21,11 @@ work.
   ``firing_by_segment``: the same per segment of the row (``segments`` equal parts; one segment by default);
   ``retention_by_segment`` (segments, H): the retention from the row's first token to the end of each segment,
   ``exp(A sum_{t <= end of segment} dt_t)``, the decay curve of the row's start along the row;
-* at the document boundaries, as means over the boundaries: ``boundary_retention``, ``exp(A (dt_e + dt_e+1))``, what
-  is left of the old document's potential after the new document's first token; ``boundary_step``,
-  ``(dt_e + dt_e+1) / 2``, the mean step over the boundary's two tokens; and ``body_step``, the mean step over the
-  other tokens (neither an EOS nor the token after one): a ``boundary_step`` well above ``body_step`` is a head that
-  flushes its compartments at the boundaries; ``boundaries`` counts the boundaries seen (0: the three are NaN).
+* at the document boundaries, as means over the boundaries: ``boundary_retention``, ``exp(A sum_k dt_k)`` over the
+  boundary's tokens k, what is left of the old document's potential after the new document's first token;
+  ``boundary_step``, the mean step over the boundary's tokens; and ``body_step``, the mean step over the other tokens
+  (neither an EOS, a start token nor the token after one): a ``boundary_step`` well above ``body_step`` is a head
+  that flushes its compartments at the boundaries; ``boundaries`` counts the boundaries seen (0: the three are NaN).
 
 :class:`HippocampalProbe`, per hippocampal layer, as means over the rows (the pool attention, the copy arbitration,
 the spiking FFN and the product-key memory each hand it their tensors):
@@ -33,7 +34,7 @@ the spiking FFN and the product-key memory each hand it their tensors):
   (``T / decay_exponent`` its e-fold length in tokens); ``clock_exponent`` (H,): ``gamma_h sum_t -mean_c log a_t,c``,
   the head's pool clock run over the row (``T / clock_exponent`` the tokens over which the head's eligibility bias
   reaches one e-fold); at the boundaries ``clock_boundary_step`` and ``clock_body_step``, the mean clock increment
-  ``-mean_c log a`` over a boundary's two tokens and elsewhere, the hippocampal counterpart of the dendritic
+  ``-mean_c log a`` over a boundary's tokens and elsewhere, the hippocampal counterpart of the dendritic
   ``boundary_step``;
 * ``write`` (H,): the mean write tag ``sigmoid(g + wb - sparsity)`` of the head, the fraction of a token's value that
   enters the pool; ``gate_firing``: the fraction of non-zero write-gate spikes;
@@ -86,18 +87,34 @@ def rope_trained_pairs(pairs: int, base: float, train_len: int) -> int:
     return max(0, min(int(pairs), int(math.floor(x * pairs)) + 1))
 
 
-def _boundary_mask(tokens: torch.Tensor, eos_id: int, who: str) -> torch.Tensor:
+def _boundary_masks(tokens: torch.Tensor, eos_id: int, bos_id, who: str):
+    """(the (B, T) EOS mask, the start-token mask or None without a start token)."""
     if tokens.dim() != 2:
         raise ValueError(f"{who}.row: tokens must be (rows, T), got {tuple(tokens.shape)}")
-    return tokens == eos_id
+    return tokens == eos_id, (None if bos_id is None else tokens == bos_id)
 
 
-def _boundary_parts(eos: torch.Tensor):
-    """From the (B, T) EOS mask: ``span`` (B, T-1) the boundaries (an EOS with a next token) and ``body`` (B, T) the
-    tokens that are neither an EOS nor the token after one."""
-    B = int(eos.shape[0])
-    after = torch.cat([eos.new_zeros(B, 1), eos[:, :-1]], dim=1)
-    return eos[:, :-1], ~(eos | after)
+def _boundary_parts(eos: torch.Tensor, bos=None):
+    """From the (B, T) EOS mask and (rows with a start token) the start-token mask: ``width`` the tokens of a boundary
+    (2, or 3 with the start token), ``span`` (B, T - width + 1) the boundaries starting at each position that the row
+    holds whole (an EOS with a next token; with the start token: an EOS followed by a start token with a next token),
+    and ``body`` (B, T) the tokens that are neither an EOS, a start token nor the token after one."""
+    B, T = (int(s) for s in eos.shape)
+    after = lambda m: torch.cat([m.new_zeros(B, 1), m[:, :-1]], dim=1)
+    if bos is None:
+        return 2, eos[:, :max(0, T - 1)], ~(eos | after(eos))
+    n = max(0, T - 2)
+    return 3, eos[:, :n] & bos[:, 1:1 + n], ~(eos | after(eos) | bos | after(bos))
+
+
+def _over_boundary(steps: torch.Tensor, width: int) -> torch.Tensor:
+    """(B, T - width + 1, ...): the sum of ``steps`` (B, T, ...) over the ``width`` tokens starting at each position."""
+    T = int(steps.shape[1])
+    n = max(0, T - width + 1)
+    out = steps[:, :n]
+    for k in range(1, width):
+        out = out + steps[:, k:k + n]
+    return out
 
 
 def _firing(spikes: torch.Tensor) -> torch.Tensor:
@@ -108,14 +125,19 @@ def _firing(spikes: torch.Tensor) -> torch.Tensor:
 
 class DendriticProbe:
     """Per-layer, per-head sums of the probed quantities; :meth:`summary` gives their means over the rows (over the
-    boundaries for the boundary readings).  ``eos_id`` is the token that ends a document in the rows."""
+    boundaries for the boundary readings).  ``eos_id`` is the token that ends a document in the rows; ``bos_id`` the
+    token written before every document of the rows (None: none is)."""
 
-    def __init__(self, eos_id: int, horizon: int = 32768, segments: int = 1) -> None:
+    def __init__(self, eos_id: int, horizon: int = 32768, segments: int = 1, bos_id=None) -> None:
         if int(horizon) <= 0 or int(segments) <= 0:
             raise ValueError(f"DendriticProbe: horizon and segments must be positive, got {horizon}, {segments}")
+        if bos_id is not None and int(bos_id) == int(eos_id):
+            raise ValueError(f"DendriticProbe: the start token {bos_id} is the end token")
         self.eos_id, self.horizon, self.segments = int(eos_id), int(horizon), int(segments)
+        self.bos_id = None if bos_id is None else int(bos_id)
         self.T = None                                                # the rows' length, from the first row
         self._eos = None                                             # (B, T) bool, the EOS tokens of the rows of row()
+        self._bos = None                                             # (B, T) bool, their start tokens (or None)
         self._read = set()                                           # the layers that read the rows of row()
         self._sums: Dict[int, Dict[str, torch.Tensor]] = {}
         self._rows: Dict[int, int] = {}
@@ -129,7 +151,7 @@ class DendriticProbe:
     def row(self, tokens: torch.Tensor) -> None:
         """The input tokens (B, T) of the forward about to run: its document boundaries are read off them.  Every
         probed forward needs its own call (a forward's mixers each read the rows once)."""
-        self._eos = _boundary_mask(tokens, self.eos_id, "DendriticProbe")
+        self._eos, self._bos = _boundary_masks(tokens, self.eos_id, self.bos_id, "DendriticProbe")
         self._read = set()
 
     @torch.no_grad()
@@ -157,8 +179,9 @@ class DendriticProbe:
         log_r_seg = A * dt.reshape(B, S, T // S, H).sum(dim=2).cumsum(dim=1)     # (B, S, H): to each segment's end
         P = int(mixer.head_dim)
         fired = (xs.reshape(B, S, T // S, H, P) != 0).sum(dim=(0, 2, 4), dtype=torch.float32) / (T // S * P)
-        span, body_mask = _boundary_parts(self._eos.to(zxbcdt.device))
-        pair = (dt[:, :-1] + dt[:, 1:])[span]                                # (n, H) the step over a boundary
+        width, span, body_mask = _boundary_parts(self._eos.to(zxbcdt.device),
+                                                 None if self._bos is None else self._bos.to(zxbcdt.device))
+        over = _over_boundary(dt, width)[span]                               # (n, H) the steps over a boundary
         body = dt[body_mask]                                                 # (n_body, H)
         acc = self._sums.get(mixer.layer_idx)                        # (fired: (S, H), the rows' sum of fractions)
         if acc is None:
@@ -173,11 +196,11 @@ class DendriticProbe:
         acc["retention_horizon"] += torch.exp(log_r * (self.horizon / T)).sum(dim=0)
         acc["exponent"] += (-log_r).sum(dim=0)
         acc["firing"] += fired
-        acc["boundary_retention"] += torch.exp(A * pair).sum(dim=0)
-        acc["boundary_step"] += (pair / 2).sum(dim=0)
+        acc["boundary_retention"] += torch.exp(A * over).sum(dim=0)
+        acc["boundary_step"] += (over / width).sum(dim=0)
         acc["body_step"] += body.sum(dim=0)
         self._rows[mixer.layer_idx] += B
-        self._counts[mixer.layer_idx]["boundaries"] += int(pair.shape[0])
+        self._counts[mixer.layer_idx]["boundaries"] += int(over.shape[0])
         self._counts[mixer.layer_idx]["body"] += int(body.shape[0])
 
     def summary(self) -> Dict[int, Dict[str, torch.Tensor]]:
@@ -203,15 +226,20 @@ class HippocampalProbe:
     """Per hippocampal layer sums of the probed quantities (see the module docstring); :meth:`summary` gives the
     means over the rows.  ``eos_id`` is the token that ends a document in the rows; ``train_len`` the training row
     length, the split of the RoPE pairs and the queries of the pool scores; ``attn_stride``: the pool scores
-    (:meth:`pool_scores`, the costly reading) are taken on every ``attn_stride``-th row set given to :meth:`row`."""
+    (:meth:`pool_scores`, the costly reading) are taken on every ``attn_stride``-th row set given to :meth:`row`;
+    ``bos_id`` the token written before every document of the rows (None: none is)."""
 
-    def __init__(self, eos_id: int, train_len: int, attn_stride: int = 1) -> None:
+    def __init__(self, eos_id: int, train_len: int, attn_stride: int = 1, bos_id=None) -> None:
         if int(train_len) <= 0 or int(attn_stride) <= 0:
             raise ValueError(f"HippocampalProbe: train_len and attn_stride must be positive, got {train_len}, "
                              f"{attn_stride}")
+        if bos_id is not None and int(bos_id) == int(eos_id):
+            raise ValueError(f"HippocampalProbe: the start token {bos_id} is the end token")
         self.eos_id, self.train_len, self.attn_stride = int(eos_id), int(train_len), int(attn_stride)
+        self.bos_id = None if bos_id is None else int(bos_id)
         self.T = None
         self._eos = None
+        self._bos = None
         self._read = set()
         self._row_sets = 0
         self._attn_turn = False
@@ -226,7 +254,7 @@ class HippocampalProbe:
 
     def row(self, tokens: torch.Tensor) -> None:
         """The input tokens (B, T) of the forward about to run (see :meth:`DendriticProbe.row`)."""
-        self._eos = _boundary_mask(tokens, self.eos_id, "HippocampalProbe")
+        self._eos, self._bos = _boundary_masks(tokens, self.eos_id, self.bos_id, "HippocampalProbe")
         self._read = set()
         self._attn_turn = self._row_sets % self.attn_stride == 0
         self._row_sets += 1
@@ -268,12 +296,12 @@ class HippocampalProbe:
         step = -la.mean(dim=-1)                                              # (T, B) >= 0 the clock increment
         self._add(acc, "decay_exponent", (-la).sum(dim=(0, 1)))              # (C,)
         self._add(acc, "clock_exponent", step.sum(dim=0).sum(dim=0) * gains.float().reshape(-1))     # (H,)
-        eos = self._eos.to(a.device)
-        span, body_mask = _boundary_parts(eos)
+        width, span, body_mask = _boundary_parts(self._eos.to(a.device),
+                                                 None if self._bos is None else self._bos.to(a.device))
         st = step.transpose(0, 1)                                            # (B, T)
-        pair = (st[:, :-1] + st[:, 1:])[span]                                # (n,)
+        over = _over_boundary(st, width)[span]                               # (n,)
         body = st[body_mask]                                                 # (n_body,)
-        self._add(acc, "clock_boundary_step", (pair / 2).sum().reshape(1))
+        self._add(acc, "clock_boundary_step", (over / width).sum().reshape(1))
         self._add(acc, "clock_body_step", body.sum().reshape(1))
         write = torch.stack([torch.sigmoid(g.float() - layer.write_sparsity).mean() for g in gn])      # (H,)
         self._add(acc, "write", write * B)
@@ -288,7 +316,7 @@ class HippocampalProbe:
             self._add(acc, name, torch.stack(share) * B)
         acc["rope_ext_pairs"] = ext / pairs
         self._rows[layer.layer_idx]["attention"] += B
-        self._counts[layer.layer_idx]["boundaries"] += int(pair.shape[0])
+        self._counts[layer.layer_idx]["boundaries"] += int(over.shape[0])
         self._counts[layer.layer_idx]["body"] += int(body.shape[0])
 
     @torch.no_grad()

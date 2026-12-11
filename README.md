@@ -110,8 +110,8 @@ model = NeuronSparkLMHeadModel.from_pretrained(name)    # fetched once, then rea
 What they find there is either a checkpoint directory (`config.json`, `model.safetensors`, `tokenizer.json`) or a
 training line of [NeuronSpark-Trainer](https://github.com/Brain2nd/NeuronSpark-Trainer): its run directory, one of its
 checkpoints, or its backup, whose newest checkpoint is loaded.  Only the files of the load are fetched.  The trainer
-ends every document with the tokenizer's end token and adds no start token: encode text with
-`add_special_tokens=False`.
+writes every document as the tokenizer's own template encodes a text, after the start token, and ends it with the end
+token: encode a prompt with `tokenizer.encode(text)` (the template adds the start token).
 
 | checkpoint | parameters | trained on |
 |---|---|---|

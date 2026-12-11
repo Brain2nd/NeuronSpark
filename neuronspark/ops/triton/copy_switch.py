@@ -28,16 +28,8 @@ Numerics: the labels are exact; aux / dw / dv / db sum in other orders than the 
 reductions), with rs factored out of rf . v and libdevice routines for the ATen functors (fp32 reduction-order class).
 The call site stays inside the training autocast region (the kernels do not depend on it).
 
-The loss over part of the targets, without gradient (:func:`copy_switch_aux_kept`): the positions whose target is not a
-token ``exclude``, the same loss with those targets ignored (``-100``).  A position's label is the same in both, since
-an earlier position counts only with the same target, so it is read off the forward's own labels and logits (an
-autograd Function with :class:`CopySwitchAuxFn`'s forward and backward hands them out beside the loss): ``term_l``
-again with ``wt = pi * valid * (y != exclude)``, as fp32 torch reductions (another order than the kernel's partial sums;
-no kernel runs twice).
-
 Pure-torch references (same signatures): :func:`copy_switch_aux_ref` (the labels, the detached predictor logit, the
-weighted cross entropy), :func:`copy_switch_aux_kept_ref` (that loss of the targets and of the targets with those equal
-to ``exclude`` ignored) and :func:`copy_switch_labels_ref` ((B, T, T) booleans).  The kernels are checked against them
+weighted cross entropy) and :func:`copy_switch_labels_ref` ((B, T, T) booleans).  The kernels are checked against them
 with the per-operator tolerance rule of :mod:`neuronspark.utils.testing`.  The per-layer operands are passed as
 explicit ``feats`` / ``weights`` lists.
 """
@@ -57,8 +49,6 @@ __all__ = [
     "LAM",
     "CopySwitchAuxFn",
     "copy_switch_aux",
-    "copy_switch_aux_kept",
-    "copy_switch_aux_kept_ref",
     "copy_switch_aux_ref",
     "copy_switch_labels",
     "copy_switch_labels_ref",
@@ -257,31 +247,6 @@ class CopySwitchAuxFn(torch.autograd.Function):
         return (None, None, None, *grads)
 
 
-class _CopySwitchAuxLabelsFn(torch.autograd.Function):
-    """:class:`CopySwitchAuxFn` (the same forward and backward) that also returns, without gradient, what its backward
-    keeps of the forward: the label and the validity (T * B,) fp32 and the logits (L, T * B) fp32, rows t * B + b
-    (:func:`copy_switch_aux_kept` reads them)."""
-
-    @staticmethod
-    def forward(ctx, lam: float, token_ids, target_ids, *flat):
-        _need(len(flat) % 6 == 0 and len(flat) >= 6, "six operands (z, r, pi, w, v, b) per layer")
-        zs, rs, pis = list(flat[0::6]), list(flat[1::6]), list(flat[2::6])
-        ws, vs, bs = list(flat[3::6]), list(flat[4::6]), list(flat[5::6])
-        out, yo, vo, logit, rso, dens = torch.ops.neuronspark.copy_switch_fwd(token_ids, target_ids, zs, rs, pis, ws,
-                                                                              vs, bs, float(lam))
-        ctx.save_for_backward(yo, vo, logit, rso, dens, *zs, *rs, *pis)
-        ctx.meta = (float(lam), len(zs))
-        ctx.mark_non_differentiable(yo, vo, logit)
-        ctx.set_materialize_grads(False)                             # (no zero gradients made for those three)
-        return out, yo, vo, logit
-
-    @staticmethod
-    def backward(ctx, gout, *_):
-        if gout is None:                                             # (the loss took no part in a backward)
-            return (None,) * (3 + 6 * ctx.meta[1])
-        return CopySwitchAuxFn.backward(ctx, gout)
-
-
 # ================================================================================================ public functions
 def _flat(feats: Sequence[Sequence[torch.Tensor]], weights: Sequence[Sequence[torch.Tensor]]) -> List[torch.Tensor]:
     _need(len(feats) == len(weights) and len(feats) >= 1,
@@ -304,26 +269,6 @@ def copy_switch_aux(ids: torch.Tensor, targets: torch.Tensor, feats: Sequence[Se
     predictor's
     (w (D,), v (D,), b (1,)) fp32 contiguous.  Differentiable in the weights."""
     return CopySwitchAuxFn.apply(float(lam), ids, targets, *_flat(feats, weights))
-
-
-def copy_switch_aux_kept(ids: torch.Tensor, targets: torch.Tensor, feats: Sequence[Sequence[torch.Tensor]],
-                         weights: Sequence[Sequence[torch.Tensor]], lam: float = LAM, exclude: int = 0
-                         ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """(aux, aux_kept): :func:`copy_switch_aux` (differentiable as there) and, without gradient, the same loss over the
-    positions whose target is not the token ``exclude``, i.e. the loss of the targets with those ignored (-100): read
-    off the forward's labels and logits (module docstring), a () fp32 tensor."""
-    flat = _flat(feats, weights)
-    aux, yo, vo, logit = _CopySwitchAuxLabelsFn.apply(float(lam), ids, targets, *flat)
-    with torch.no_grad():
-        L = len(feats)
-        keep = (targets != int(exclude)).transpose(0, 1).reshape(-1).to(torch.float32)      # (T * B,) rows t * B + b
-        pis = torch.stack([flat[6 * li + 2].reshape(-1).to(torch.float32) for li in range(L)])     # (L, T * B)
-        wt = pis * (vo * keep)
-        ls = torch.clamp(logit, max=0.0) - torch.log1p(torch.exp(-logit.abs()))         # log sigmoid, as the kernel
-        bce = (1.0 - yo) * logit - ls
-        terms = (wt * bce).sum(dim=1) / wt.sum(dim=1).clamp(min=1.0)
-        kept = float(lam) * (terms.sum() * (1.0 / L))
-    return aux, kept
 
 
 def copy_switch_labels(ids: torch.Tensor, targets: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -364,17 +309,6 @@ def copy_switch_aux_ref(ids: torch.Tensor, targets: torch.Tensor, feats: Sequenc
             terms.append((wt * bce).sum() / den)
     _need(len(terms) >= 1, "at least one hippocampal layer")
     return lam * torch.stack(terms).mean()
-
-
-def copy_switch_aux_kept_ref(ids: torch.Tensor, targets: torch.Tensor, feats: Sequence[Sequence[torch.Tensor]],
-                             weights: Sequence[Sequence[torch.Tensor]], lam: float = LAM, exclude: int = 0
-                             ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Pure-torch reference of :func:`copy_switch_aux_kept`: :func:`copy_switch_aux_ref` of the targets, and (without
-    gradient) of the targets with those equal to ``exclude`` ignored."""
-    masked = torch.where(targets == int(exclude), torch.full_like(targets, -100), targets)
-    with torch.no_grad():
-        kept = copy_switch_aux_ref(ids, masked, feats, weights, lam)
-    return copy_switch_aux_ref(ids, targets, feats, weights, lam), kept
 
 
 # ================================================================================================ kernels

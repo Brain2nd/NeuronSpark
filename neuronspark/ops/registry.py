@@ -257,10 +257,6 @@ _SPECS: List[OpSpec] = [
     _op("copy_switch_aux", _T + "copy_switch", "ids targets feats weights lam",
         "scalar fp32", "train",
         doc="ids, targets (B, T) int64, feats 6 x (z, r, pi) detached, weights 6 x (w, v, b), lam = 0.5"),
-    _op("copy_switch_aux_kept", _T + "copy_switch", "ids targets feats weights lam exclude",
-        "(aux scalar fp32 as copy_switch_aux, aux_kept scalar fp32 without gradient: the loss over the targets != "
-        "exclude)", "train",
-        doc="as copy_switch_aux; exclude a token id"),
     _op("balance_ce_per_token", _T + "lm_tail", "logits labels contribs widths",
         "(R,) fp32 per-token cross entropy of the balanced logits", "train",
         doc="logits (R, V) bf16 dense, labels (R,) int64 (-100 ignored), contribs ((R, 16), (R, 32)) bf16, "

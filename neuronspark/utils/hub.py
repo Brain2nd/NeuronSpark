@@ -313,8 +313,9 @@ def load_tokenizer(name_or_path: _PathLike, revision: Optional[str] = None):
     """The tokenizer of a checkpoint (``tokenizers.Tokenizer``), from any source :func:`locate` reads; the weights are
     not fetched.
 
-    NeuronSpark-Trainer tokenizes a document without the tokenizer's special tokens and ends it with the end token, so
-    a prompt for a model it trained is ``tokenizer.encode(text, add_special_tokens=False).ids``."""
+    NeuronSpark-Trainer writes a document as the tokenizer's own template encodes its text, after the start token, and
+    ends it with the end token, so a prompt for a model it trained is ``tokenizer.encode(text).ids`` (the template
+    adds the start token)."""
     src = locate(name_or_path, revision=revision, weights=False)
     if src.tokenizer is None:
         raise FileNotFoundError(f"{src.origin}: no tokenizer file ({TOKENIZER_NAME})")
